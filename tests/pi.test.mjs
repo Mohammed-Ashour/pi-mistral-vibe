@@ -218,7 +218,9 @@ for (const hasUI of [false, true]) {
     t.after(() => handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx));
     handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
     await collect(provider.streamSimple(mdl, { messages: [user("hi")] }, { sessionId: "pi-session" }));
-    await new Promise((r) => setTimeout(r, 1800));
+    // The spare is scheduled 1 s after the turn: wait for it (interactive), or well past it (print).
+    const until = Date.now() + (hasUI ? 8000 : 2500);
+    while (Date.now() < until && !(hasUI && box.events("initialize").length >= 2)) await new Promise((r) => setTimeout(r, 50));
     assert.equal(box.events("initialize").length, hasUI ? 2 : 1);
   });
 }

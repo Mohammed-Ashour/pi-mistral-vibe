@@ -61,7 +61,7 @@ Vibe's own tools are off, so nothing runs outside the host's view. [Security](#s
 
 Needs Mistral Vibe signed in (run `vibe` once) and `vibe-acp` on `PATH`, in `~/.local/bin`, or at `VIBE_ACP_BIN`.
 
-Headless Pi (`pi -p`, JSON mode, CI) only reads the cached model list. On a fresh machine, fill it once after signing in to Vibe: `node ~/.pi/agent/git/github.com/Mohammed-Ashour/pi-mistral-vibe/scripts/refresh-models.mjs` (Node 22.18 or newer).
+Headless Pi (`pi -p`, JSON mode, CI) does not refresh the model list; it reads the plugin's cache or Vibe's own catalog cache. If neither exists yet, fill it once after signing in to Vibe: `node ~/.pi/agent/git/github.com/Mohammed-Ashour/pi-mistral-vibe/scripts/refresh-models.mjs` (Node 22.18 or newer).
 
 Pi:
 

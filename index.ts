@@ -75,13 +75,18 @@ export default function mistralVibe(pi: ExtensionAPI): void {
     try { ctxRef.ui.setStatus(STATUS_KEY, text); } catch { /* UI gone */ }
   };
 
+  // A context from a replaced session throws on access: treat that as "UI unknown" (spare stays on).
+  const noUI = (): boolean => {
+    try { return ctxRef?.hasUI === false; } catch { return false; }
+  };
+
   // No process starts in the factory (Pi's rule); the core is made at first use.
   const getCore = (): VibeCore => {
     core ??= createVibeCore(ai as unknown as HostApi, {
       clientName: "pi",
       clientVersion: "mistral-vibe",
       // Print and JSON runs (no UI) answer once and exit: a replacement spare would start for nothing.
-      ...(ctxRef?.hasUI === false && process.env.MISTRAL_VIBE_SPARE === undefined ? { spare: false } : {}),
+      ...(process.env.MISTRAL_VIBE_SPARE === undefined && noUI() ? { spare: false } : {}),
       defaultKey: () => sessionKey,
       onStage: status,
       onNotice: (message) => {

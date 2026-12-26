@@ -138,3 +138,14 @@ test("scripts/refresh-models.mjs fills an empty model cache through vibe-acp", a
   assert.match(out, /Cached \d+ Vibe models? in /);
   assert.ok(core.knownModels(box.env).length > 0, "the cache now lists models");
 });
+
+test("scripts/refresh-models.mjs fails instead of reporting an old cache when Vibe cannot be reached", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const box = sandbox(t, { VIBE_ACP_BIN: "/nonexistent/vibe-acp", PATH: "/nonexistent" });
+  mkdirSync(box.env.MISTRAL_VIBE_CACHE_DIR, { recursive: true });
+  writeFileSync(join(box.env.MISTRAL_VIBE_CACHE_DIR, "models.json"), JSON.stringify({ at: 1, source: "test", models: [{ id: "old", name: "Old", levels: [] }] }));
+  const script = join(import.meta.dirname, "..", "scripts", "refresh-models.mjs");
+  const run = spawnSync(process.execPath, [script], { env: box.env, encoding: "utf8" });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /Could not (refresh|list)/);
+});
