@@ -127,3 +127,14 @@ test("the staged config raises Vibe's compaction threshold for known models", as
   assert.match(config, /\[\[models\]\]\nalias = "mistral-x"\nauto_compact_threshold = 238144/);
   assert.equal(core.maxCompactThreshold(262144), 238144);
 });
+
+test("scripts/refresh-models.mjs fills an empty model cache through vibe-acp", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { fakeAgent } = await import("./helpers.mjs");
+  const box = sandbox(t, { VIBE_ACP_BIN: fakeAgent });
+  const script = join(import.meta.dirname, "..", "scripts", "refresh-models.mjs");
+  assert.deepEqual(core.knownModels(box.env), [], "starts with no models anywhere");
+  const out = execFileSync(process.execPath, [script], { env: box.env, encoding: "utf8" });
+  assert.match(out, /Cached \d+ Vibe models? in /);
+  assert.ok(core.knownModels(box.env).length > 0, "the cache now lists models");
+});

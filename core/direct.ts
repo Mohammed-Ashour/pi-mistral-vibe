@@ -14,12 +14,16 @@ export function directInterpreter(command: string): string | undefined {
   } catch { return; }
 }
 
+const RESERVED_DIRECT_NAMES = new Set(["edit", "read_file", "write_file", "run_typescript", "search_tool_functions"]);
+
 export function aliases(tools: readonly BridgeTool[]): readonly BridgeTool[] {
   const names = new Set(tools.map(t => t.name));
   return tools.map(t => {
-    if (t.name !== "edit") return t;
-    let name = "pi_edit";
-    for (let i = 2; names.has(name); i++) name = "pi_edit_" + i;
+    if (!RESERVED_DIRECT_NAMES.has(t.name)) return t;
+    const base = "pi_" + t.name;
+    let name = base;
+    for (let i = 2; names.has(name); i++) name = base + "_" + i;
+    names.add(name);
     return { ...t, name };
   });
 }
@@ -31,6 +35,15 @@ export const DIRECT_GATE_EXIT = 78;
 export const launcher = String.raw`
 import inspect, sys
 from importlib.metadata import version
+
+def check(ok):
+    if not ok:
+        raise RuntimeError("unsupported Vibe direct MCP interface")
+
+# Package metadata first: an unsupported install is rejected before Vibe's slow imports.
+check(version("mistral-vibe") == "3.2.9")
+check(version("mistralai-vibe-harness") == "0.1.53")
+
 from types import SimpleNamespace
 from vibe.acp.entrypoint import main
 from vibe import __version__
@@ -38,12 +51,7 @@ from mistralai_vibe_local_harness import protocol as p
 from mistralai_vibe_local_harness.vibe import _host as h
 from mistralai_vibe_local_harness.vibe._mcp_models import MCPToolDescriptor, MCPToolGroup
 
-def check(ok):
-    if not ok:
-        raise RuntimeError("unsupported Vibe direct MCP interface")
-
-check(__version__ == version("mistral-vibe") == "3.2.9")
-check(version("mistralai-vibe-harness") == "0.1.53")
+check(__version__ == "3.2.9")
 original = h._integration_tool_groups
 settings = p.RustToolSettings
 init = settings.__init__

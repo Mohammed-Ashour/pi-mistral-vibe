@@ -80,6 +80,8 @@ export default function mistralVibe(pi: ExtensionAPI): void {
     core ??= createVibeCore(ai as unknown as HostApi, {
       clientName: "pi",
       clientVersion: "mistral-vibe",
+      // Print and JSON runs (no UI) answer once and exit: a replacement spare would start for nothing.
+      ...(ctxRef?.hasUI === false && process.env.MISTRAL_VIBE_SPARE === undefined ? { spare: false } : {}),
       defaultKey: () => sessionKey,
       onStage: status,
       onNotice: (message) => {
