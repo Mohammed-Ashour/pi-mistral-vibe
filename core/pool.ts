@@ -19,7 +19,7 @@
 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { aliases, DIRECT_GATE_EXIT, directInterpreter, launcher } from "./direct.ts";
+import { aliases, DIRECT_CONFLICT, DIRECT_GATE_EXIT, directInterpreter, launcher } from "./direct.ts";
 import { AcpClosedError, AcpConnection, abortError, type AcpConfigOption, type AcpContent, type AcpPromptResult, type AcpUpdate } from "./acp.ts";
 import {
   Bridge, bridgeToolOf, metaToolName, toolFingerprint, type BridgeResult, type BridgeTool, type McpContent, type Park, type ToolCallInfo,
@@ -845,6 +845,13 @@ export class VibePool {
         state.error = worker.proc.direct && error instanceof AcpClosedError && error.code === DIRECT_GATE_EXIT
           ? new Error(DIRECT_GATE_MESSAGE)
           : error instanceof Error ? error : new Error(String(error));
+        // Vibe refused a host tool name before any request ran: nothing ran, so the next turn can use
+        // the normal mode. Without this, every turn fails until the tool is renamed.
+        if (worker.proc.direct && DIRECT_CONFLICT.test(state.error.message)) {
+          this.fallback("Direct mode refused a host tool name that clashes with a Vibe built-in.");
+          if (this.warmValue && procOf(this.warmValue).direct) this.dropSpare(this.warmValue, new Error("direct mode off"));
+          state.error = new Error(`${state.error.message} The next turn uses the normal mode.`);
+        }
       },
     ).finally(() => {
       state.done = true;

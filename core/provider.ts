@@ -8,7 +8,7 @@
 
 import { appendFileSync } from "node:fs";
 import { isAbortError } from "./acp.ts";
-import { projectTools, type BridgeTool } from "./bridge.ts";
+import { MAX_TOOLS, projectTools, type BridgeTool } from "./bridge.ts";
 import { hostLevel, knownModels, resolveThinking, writeHints } from "./discovery.ts";
 import { maxCompactThreshold } from "./home.ts";
 import { VibePool, type PoolOptions, type Stage } from "./pool.ts";
@@ -224,6 +224,15 @@ export function createVibeCore(host: HostApi, options: CoreOptions = {}): VibeCo
         noticed.add(`${key}\u0000${notice}`);
         if (options.stageNotes) note(notice);
         else options.onNotice?.(notice.replace(/^Vibe: /, "Mistral Vibe: "));
+      }
+      // The bridge offers at most MAX_TOOLS host tools; the rest would be silently unavailable.
+      const cap = rawTools.length > MAX_TOOLS && tools.length === MAX_TOOLS
+        ? `Vibe: only the first ${MAX_TOOLS} of ${rawTools.length} host tools reach it; the rest are not offered.`
+        : undefined;
+      if (cap && !noticed.has(`${key}\u0000${cap}`)) {
+        noticed.add(`${key}\u0000${cap}`);
+        if (options.stageNotes) note(cap);
+        else options.onNotice?.(cap.replace(/^Vibe: /, "Mistral Vibe: "));
       }
       let heartbeat: ReturnType<typeof setInterval> | undefined;
       if (options.stageNotes && heartbeatMs > 0) {

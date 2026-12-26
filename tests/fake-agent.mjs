@@ -304,6 +304,9 @@ const handlers = {
     return { configOptions: configOptions(s) };
   },
   async "session/prompt"(p) {
+    if (process.env.FAKE_DIRECT === "1" && JSON.stringify(p.prompt).includes("CONFLICT")) {
+      throw Object.assign(new Error('direct tool name "wait" conflicts with a built-in tool'), { code: -32603 });
+    }
     const s = sessions.get(p.sessionId);
     if (s.current) log("overlap", { session: s.id });
     const prompt = { cancelled: false };

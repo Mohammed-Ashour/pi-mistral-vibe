@@ -35,7 +35,7 @@ const TOKEN_HEADER = "x-pi-bridge-token";
 const PATH = "/mcp";
 const MAX_BODY = 8 * 1024 * 1024;
 const MAX_RESULT_CHARS = 64_000;
-const MAX_TOOLS = 128;
+export const MAX_TOOLS = 128;
 const PROTOCOLS = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
 export interface BridgeTool {

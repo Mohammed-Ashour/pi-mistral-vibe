@@ -7,7 +7,7 @@ import {
 import {
   type ModelCatalog, ModelId, type ModelInfo, ModelProviderInfo, ModelsRefreshedAt, type ProviderTypeId,
 } from "@earendil-works/pi-roam/v1/providers";
-import { thingServer } from "@earendil-works/pi-roam/v1/server";
+import { getSupportedThinkingLevels, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { ModelDefinitions, ModelRows, modelRows } from "@earendil-works/pi-roam/v1/server/providers";
 import { cacheFile, discoverModels, knownModels, readCache, toHostModel, type VibeModelInfo } from "../core/index.ts";
 import { VibeModels } from "./contract.ts";
@@ -77,6 +77,8 @@ export function createServer(discovery: Discovery = defaultDiscovery) {
           const model = toHostModel(m, PROVIDER_ID);
           return {
             model: m.id as ModelId, name: m.name, reasoning: model.reasoning,
+            // Contract v2: the levels the model runs at. Roam reads them to show and clamp a thinking choice.
+            thinkingLevels: getSupportedThinkingLevels(model),
             contextWindow: model.contextWindow, cost: model.cost,
           };
         }))),

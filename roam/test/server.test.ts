@@ -26,6 +26,9 @@ test("the cached catalog is served at once and discovery runs in the background"
       await until(ref.models, (value) => value.rows.length === 1, within("cached models", ctx));
       assert.equal(ref.models.value.rows[0]?.model, "fake-one");
       assert.equal(ref.models.value.rows[0]?.reasoning, true);
+      // Vibe has low/high/max; a level it lacks maps down to the nearest one it has (thinkingLevelMap), so the
+      // levels a host can pass through are these five, the same list pi-ai gives Pi for this model.
+      assert.deepEqual(ref.models.value.rows[0]?.thinkingLevels, ["low", "medium", "high", "xhigh", "max"], "the levels Roam offers");
       assert.equal(ref.promptCache.value.warm, false);
       assert.equal(ref.info.value.status, "signedIn");
       assert.equal(refreshes, 1, "discovery started but did not block start-up");

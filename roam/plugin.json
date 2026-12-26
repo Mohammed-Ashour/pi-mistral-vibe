@@ -1,6 +1,6 @@
 {
   "name": "local.mistralvibe",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "title": "Mistral Vibe (fast ACP)",
   "description": "Mistral Vibe models in Roam's model picker through the local vibe-acp, with warm sessions and live steering. Vibe's actions run as Roam tool calls.",
   "icon": "bolt",

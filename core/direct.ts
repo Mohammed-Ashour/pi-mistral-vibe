@@ -14,7 +14,22 @@ export function directInterpreter(command: string): string | undefined {
   } catch { return; }
 }
 
-const RESERVED_DIRECT_NAMES = new Set(["edit", "read_file", "write_file", "run_typescript", "search_tool_functions"]);
+/**
+ * Host tool names Vibe 3.2.9 refuses in direct mode ("direct tool name X conflicts with a built-in
+ * tool") before any model request. Found by sweeping candidate names through the installed Vibe 3.2.9
+ * (Run 5): the first five are Vibe's file and programmatic tools, the rest are its runtime built-ins
+ * (self.wait, self.sleep, process.*, builtin.auth.*). The other candidates were accepted.
+ * Each one gets a pi_ alias, so a host tool with one of these names keeps working in direct mode.
+ */
+const RESERVED_DIRECT_NAMES = new Set([
+  "edit", "read_file", "write_file", "run_typescript", "search_tool_functions",
+  "wait", "sleep",
+  "process_start", "process_output", "process_write", "process_list", "process_stop",
+  "request_sign_in", "list_unauthenticated_sources",
+]);
+
+/** Vibe's refusals of a direct-mode tool set (a name clash, or a duplicate after aliasing). */
+export const DIRECT_CONFLICT = /conflicts with a built-in tool|ambiguous duplicate direct tool name/;
 
 export function aliases(tools: readonly BridgeTool[]): readonly BridgeTool[] {
   const names = new Set(tools.map(t => t.name));
