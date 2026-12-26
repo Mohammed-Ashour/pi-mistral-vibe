@@ -1,10 +1,11 @@
 {
-  "name": "mistral-vibe",
+  "name": "pi-mistral-vibe",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Fast Mistral Vibe (ACP) provider for Pi and Pi Roam: warm vibe-acp sessions, live steering, host tools only.",
   "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/Mohammed-Ashour/pi-mistral-vibe.git" },
   "pi": {
     "extensions": [
       "./index.ts"

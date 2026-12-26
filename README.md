@@ -1,25 +1,24 @@
-# mistral-vibe
+# pi-mistral-vibe
 
 Mistral Vibe's models in [Pi](https://pi.dev) and Pi Roam, through the local `vibe-acp`. The plugin keeps a Vibe session warm, so the first reply starts in about half a second. A message you type while Vibe works reaches it. Every file read, edit and command Vibe runs is a Pi tool call, with Pi's approvals and rendering.
 
-![Pi with a Mistral Vibe model: it reads stats.py and test_stats.py, fixes median, runs the tests, then adds the docstring asked for in a message typed while it worked](../../../docs/media/vibe-in-pi.gif)
+![Pi with a Mistral Vibe model: it reads stats.py and test_stats.py, fixes median, runs the tests, then adds the docstring asked for in a message typed while it worked](docs/media/vibe-in-pi.gif)
 
 ## Quick start
 
-Sign in to Mistral Vibe once by running `vibe`, and make sure `vibe-acp` is on `PATH` or in `~/.local/bin`. Then, from the repository root:
+Sign in to Mistral Vibe once by running `vibe`, and make sure `vibe-acp` is on `PATH` or in `~/.local/bin`. Then:
 
 ```bash
-./setup install mistral-vibe        # Pi
-./setup install mistral-vibe-roam   # Pi Roam
+pi install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.0
 ```
 
-In Pi, run `/reload` and pick a `mistral-vibe` model with `/model`. [Install details](#install-details) covers installing by hand and replacing pi-vibe-acp.
+In Pi, run `/reload` and pick a `mistral-vibe` model with `/model`. For Pi Roam, and for replacing pi-vibe-acp, see [Install details](#install-details).
 
 ## Speed
 
 Against plain `vibe -p` on the same model and five edit tasks, three runs each:
 
-![Bar charts: seconds per task 11.6 to 12.5 for plain vibe over two benchmark rounds, 20.1 for the plugin before, 12.2 now; tool calls 6.5 to 7.1, 11.6, 6.3; input tokens 65k to 66k, 61k, 30k](../../../docs/media/benchmark.svg)
+![Bar charts: seconds per task 11.6 to 12.5 for plain vibe over two benchmark rounds, 20.1 for the plugin before, 12.2 now; tool calls 6.5 to 7.1, 11.6, 6.3; input tokens 65k to 66k, 61k, 30k](docs/media/benchmark.svg)
 
 The plugin used to be the slow one. Vibe shows an MCP server's tools to the model only after a tool search, so the model guessed tool names, tried its own blocked tools, and searched two or three times before its first real call. Each session now starts with the exact call form and a signature for each Pi tool, as many as fit an 8,000-character budget (past it, a tool gets its name and summary). Input tokens are lower than plain Vibe's because the plugin uses Vibe's minimal system prompt and the model takes fewer steps. [BENCHMARK.md](BENCHMARK.md) has the method, the start-up timings and the raw numbers.
 
@@ -62,48 +61,33 @@ Vibe's own tools are off, so nothing runs outside the host's view. [Security](#s
 
 Needs Mistral Vibe signed in (run `vibe` once) and `vibe-acp` on `PATH`, in `~/.local/bin`, or at `VIBE_ACP_BIN`.
 
-With the repository installer (from the repository root):
+Pi:
 
 ```bash
-./setup install mistral-vibe            # Pi: copies this folder to ~/.pi/agent/extensions/mistral-vibe
-./setup install mistral-vibe-roam       # Pi Roam: copies this folder to ~/.config/pi/plugins/mistral-vibe-roam,
-                                        # then runs pi-roam apply for every running Pi
-./setup update                          # later: apply repository changes to unedited copies
-```
-
-Pi Roam loads `~/.config/pi/plugins` itself, so the installer needs no `pi-roam plugin install`. Do not also add this folder as a plugin source by hand: Roam would then see `local.mistralvibe` twice.
-
-By hand instead, Pi:
-
-```bash
-cp -R pi-extensions/extensions/mistral-vibe ~/.pi/agent/extensions/
+pi install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.0
 # then /reload in pi and pick a mistral-vibe model with /model
 ```
 
-Pi Roam (the app's CLI is inside the app bundle):
+Pi Roam (the app's CLI is inside the app bundle; Roam builds only `roam/`, listed in `package.json` under `chord.plugins`):
 
 ```bash
-mkdir -p ~/.local/share/pi-roam-sources
-rsync -a --delete --exclude node_modules pi-extensions/extensions/mistral-vibe/ ~/.local/share/pi-roam-sources/mistral-vibe/
 ROAM="/Applications/Pi Roam.app/Contents/Resources/runtime"
 "$ROAM/node/bin/node" "$ROAM/pi-roam/node_modules/@earendil-works/pi-roam/dist/pi-roam.js" \
-  plugin install ~/.local/share/pi-roam-sources/mistral-vibe --yes
+  plugin install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.0 --yes
 ```
 
-Installing from a copy keeps anything Roam adds to the source folder out of this repository. To update later, rsync again and run `pi-roam plugin update ~/.local/share/pi-roam-sources/mistral-vibe`.
+To upgrade, install the new tag the same way (`pi install` and `pi-roam plugin install` replace the pinned ref). Installing or updating the Roam plugin reloads Pi Roam, which ends any run in progress there.
 
-This plugin replaces pi-vibe-acp (Pi, provider `vibe`) and the `local.mistral-vibe-models` Roam plugin. When `./setup` installs `mistral-vibe`, it removes pi-vibe-acp with `pi remove`; when it installs `mistral-vibe-roam`, it removes the `mistral-vibe-models` plugin source from each running Pi with `pi-roam plugin remove`. It leaves that source's folder on disk and prints its path and size, so you can delete it yourself.
+The [toolkits](https://github.com/Mohammed-Ashour/toolkits) installer installs both from this repository: `./setup install mistral-vibe mistral-vibe-roam`.
 
-Not using `./setup`? Remove the old ones by hand, or both providers show up side by side:
+This plugin replaces pi-vibe-acp (Pi, provider `vibe`) and the `local.mistral-vibe-models` Roam plugin. Remove the old ones, or both providers show up side by side:
 
 ```bash
 pi list                                    # find the pi-vibe-acp source
 pi remove git:github.com/huaxel/pi-vibe-acp   # or npm:@juanbenjumea/pi-vibe-acp, with its @ref if listed
 # Pi Roam ($ROAM as above):
 "$ROAM/node/bin/node" "$ROAM/pi-roam/node_modules/@earendil-works/pi-roam/dist/pi-roam.js" plugin sources
-"$ROAM/node/bin/node" "$ROAM/pi-roam/node_modules/@earendil-works/pi-roam/dist/pi-roam.js" \
-  plugin remove dir:$HOME/.local/share/pi-roam-sources/mistral-vibe-models
-rm -rf ~/.local/share/pi-roam-sources/mistral-vibe-models   # optional: the old source folder
+"$ROAM/node/bin/node" "$ROAM/pi-roam/node_modules/@earendil-works/pi-roam/dist/pi-roam.js" plugin remove <the mistral-vibe-models source>
 ```
 
 ## Direct mode (experimental)
@@ -142,9 +126,9 @@ Temp folders are named `mistral-vibe-home-<pid>-*` and `mistral-vibe-cwd-<pid>-*
 ## Tests
 
 ```bash
-./pi-extensions/test.sh                                   # unit tests (fake vibe-acp) + type check
-pi-extensions/extensions/mistral-vibe/tests/roam.sh       # Roam plugin check, type check and tests with the app's Node
-MISTRAL_VIBE_LIVE=1 node pi-extensions/extensions/mistral-vibe/tests/live-smoke.mjs   # tiny prompts and one file read, real vibe-acp
+scripts/test.sh                                   # unit tests (fake vibe-acp) + type check; needs pi installed globally
+tests/roam.sh                                     # Roam plugin check, type check and tests with the app's Node
+MISTRAL_VIBE_LIVE=1 node tests/live-smoke.mjs     # tiny prompts and one file read, real vibe-acp
 ```
 
 `tests/roam.sh` copies the folder to a temp directory and links the app's `node_modules` there, so this folder never gets a `node_modules`. The live smoke test copies `~/.vibe`'s top-level files into a temp folder and never writes to `~/.vibe`. Its last step asks Vibe to read a file and fails unless the read reaches the host as a tool call and Vibe's session journal holds no `runtime_builtin` call. Numbers are in `BENCHMARK.md`.

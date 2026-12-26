@@ -1,4 +1,4 @@
-mistral-vibe includes code adapted from pi-vibe-acp 0.10.0
+pi-mistral-vibe includes code adapted from pi-vibe-acp 0.10.0
 (https://www.npmjs.com/package/@juanbenjumea/pi-vibe-acp): the agent profile
 (core/profile.ts), the loopback MCP bridge framing and park/poll design
 (core/bridge.ts), and the OAuth token write-back (core/home.ts).
