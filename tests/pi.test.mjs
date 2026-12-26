@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { extDir, fakeAgent, jiti, packageDir, sandbox } from "./helpers.mjs";
+import { collect, extDir, fakeAgent, jiti, packageDir, sandbox, user } from "./helpers.mjs";
 
 chmodSync(fakeAgent, 0o755);
 
@@ -198,3 +198,29 @@ test("real Pi AgentSession: reopening the session (restart, /resume) resumes the
   assert.match(last, /what colour/);
   assert.doesNotMatch(last, /conversation_so_far/, "no replay");
 });
+
+for (const hasUI of [false, true]) {
+  test(`${hasUI ? "interactive" : "print"} Pi ${hasUI ? "keeps" : "starts no"} replacement spare after a turn`, async (t) => {
+    const box = setup(t);
+    delete process.env.MISTRAL_VIBE_SPARE; // the shipped default; setup's restore puts it back
+    const extension = (await jiti.import(join(extDir, "index.ts"))).default;
+    const handlers = new Map();
+    let provider;
+    extension({
+      registerProvider: (p) => { provider = p; },
+      on: (name, handler) => handlers.set(name, handler),
+      getActiveTools: () => [],
+      getAllTools: () => [],
+      getThinkingLevel: () => "low",
+    });
+    const mdl = provider.getModels()[0];
+    const ctx = { hasUI, model: mdl, ui: { setStatus() {}, notify() {} }, sessionManager: { getSessionId: () => "pi-session" } };
+    t.after(() => handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx));
+    handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+    await collect(provider.streamSimple(mdl, { messages: [user("hi")] }, { sessionId: "pi-session" }));
+    // The spare is scheduled 1 s after the turn: wait for it (interactive), or well past it (print).
+    const until = Date.now() + (hasUI ? 8000 : 2500);
+    while (Date.now() < until && !(hasUI && box.events("initialize").length >= 2)) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(box.events("initialize").length, hasUI ? 2 : 1);
+  });
+}

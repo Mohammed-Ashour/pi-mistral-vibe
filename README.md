@@ -9,7 +9,7 @@ Mistral Vibe's models in [Pi](https://pi.dev) and Pi Roam, through the local `vi
 Sign in to Mistral Vibe once by running `vibe`, and make sure `vibe-acp` is on `PATH` or in `~/.local/bin`. Then:
 
 ```bash
-pi install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.0
+pi install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.1
 ```
 
 In Pi, run `/reload` and pick a `mistral-vibe` model with `/model`. For Pi Roam, and for replacing pi-vibe-acp, see [Install details](#install-details).
@@ -61,10 +61,12 @@ Vibe's own tools are off, so nothing runs outside the host's view. [Security](#s
 
 Needs Mistral Vibe signed in (run `vibe` once) and `vibe-acp` on `PATH`, in `~/.local/bin`, or at `VIBE_ACP_BIN`.
 
+Headless Pi (`pi -p`, JSON mode, CI) does not refresh the model list; it reads the plugin's cache or Vibe's own catalog cache. If neither exists yet, fill it once after signing in to Vibe: `node ~/.pi/agent/git/github.com/Mohammed-Ashour/pi-mistral-vibe/scripts/refresh-models.mjs` (Node 22.18 or newer).
+
 Pi:
 
 ```bash
-pi install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.0
+pi install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.1
 # then /reload in pi and pick a mistral-vibe model with /model
 ```
 
@@ -73,7 +75,7 @@ Pi Roam (the app's CLI is inside the app bundle; Roam builds only `roam/`, liste
 ```bash
 ROAM="/Applications/Pi Roam.app/Contents/Resources/runtime"
 "$ROAM/node/bin/node" "$ROAM/pi-roam/node_modules/@earendil-works/pi-roam/dist/pi-roam.js" \
-  plugin install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.0 --yes
+  plugin install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.1 --yes
 ```
 
 To upgrade, install the new tag the same way (`pi install` and `pi-roam plugin install` replace the pinned ref). Installing or updating the Roam plugin reloads Pi Roam, which ends any run in progress there.
@@ -92,7 +94,7 @@ pi remove git:github.com/huaxel/pi-vibe-acp   # or npm:@juanbenjumea/pi-vibe-acp
 
 ## Direct mode (experimental)
 
-Vibe 3.2.9 lets the model reach MCP tools only from inside a `run_typescript` script, so on Mistral 5 models the plugin's tool calls cost extra steps and output. With `MISTRAL_VIBE_DIRECT=1`, the plugin starts `vibe-acp` through a small Python launcher that changes two settings in memory before Vibe starts: Pi's tools are exposed to the model directly, and Vibe's own file, command and script tools are switched off. Nothing in the installed Vibe is modified. Pi still runs every tool call, with its approvals and rendering. Pi's `edit` is shown to the model as `pi_edit`, because `edit` is a reserved name in Vibe.
+Vibe 3.2.9 lets the model reach MCP tools only from inside a `run_typescript` script, so on Mistral 5 models the plugin's tool calls cost extra steps and output. With `MISTRAL_VIBE_DIRECT=1`, the plugin starts `vibe-acp` through a small Python launcher that changes two settings in memory before Vibe starts: Pi's tools are exposed to the model directly, and Vibe's own file, command and script tools are switched off. Nothing in the installed Vibe is modified. Pi still runs every tool call, with its approvals and rendering. Pi tools whose names Vibe reserves (`edit`, `read_file`, `write_file`, `run_typescript`, `search_tool_functions`) are shown to the model with a `pi_` prefix, for example `pi_edit`; a number is added if that name is taken too.
 
 Safety checks:
 
@@ -113,7 +115,7 @@ All optional, read from the environment.
 | `VIBE_ACP_BIN` | `PATH`, then `~/.local/bin` | Path to `vibe-acp` |
 | `VIBE_HOME` | `~/.vibe` | Vibe home to read config and sign-in from (never written, except refreshed OAuth tokens) |
 | `MISTRAL_VIBE_IDLE_MS` | 900000 (15 min), minimum 60000 | Stop a conversation's idle process after this long |
-| `MISTRAL_VIBE_SPARE` | on | `0` turns off the spare process |
+| `MISTRAL_VIBE_SPARE` | on, off in print and JSON runs | `0` turns off the spare process, `1` keeps it in print and JSON runs |
 | `MISTRAL_VIBE_NO_PREWARM` | off | `1` turns off prewarming |
 | `MISTRAL_VIBE_MODE` | `ask` | Vibe approval mode set on new sessions. `auto-approve` is not available (the plugin turns it off) |
 | `MISTRAL_VIBE_STEER` | `inline` | `followup` always sends steering as a separate prompt; `off` reproduces the old lost-message bug (diagnostics only). Any other value warns and uses `inline` |

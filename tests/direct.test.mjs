@@ -118,3 +118,24 @@ test("after a gate exit, a direct process that was busy is not reused for later 
   assert.match(last, /<conversation_so_far>[\s\S]*file body/, "the conversation is replayed there");
   assert.match(last, /tools\.mcp_pi\.read/, "with the normal-mode tool note");
 });
+
+test("direct aliases avoid Vibe builtins and occupied Pi names", () => {
+  const reserved = ["edit", "read_file", "write_file", "run_typescript", "search_tool_functions"];
+  const host = reserved.flatMap(name => [name, "pi_" + name, "pi_" + name + "_2"]);
+  const tools = core.projectTools(host.map(name => tool(name)));
+  const mapped = aliases(tools);
+  assert.equal(new Set(mapped.map(t => t.name)).size, host.length);
+  for (const t of mapped) {
+    assert.equal(t.name, reserved.includes(t.hostName) ? "pi_" + t.hostName + "_3" : t.hostName);
+  }
+  assert.deepEqual(aliases(mapped), mapped);
+});
+
+test("the direct launcher checks package versions before importing Vibe", async () => {
+  const { launcher } = await jiti.import(join(extDir, "core/direct.ts"));
+  const firstVibeImport = launcher.search(/^from (vibe|mistralai_vibe_local_harness)\b/m);
+  assert.ok(firstVibeImport > 0);
+  assert.ok(launcher.indexOf('version("mistral-vibe")') < firstVibeImport);
+  assert.ok(launcher.indexOf('version("mistralai-vibe-harness")') < firstVibeImport);
+  assert.match(launcher.slice(firstVibeImport), /check\(__version__ == "3\.2\.9"\)/, "the runtime version is still checked");
+});
