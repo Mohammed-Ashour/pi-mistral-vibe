@@ -319,3 +319,13 @@ test("extra spares follow a model switch, so the next burst needs no config chan
   const second = await burst(vibe, model("fake-two"), ["d", "e", "f"]);
   assert.ok(second.every((ms) => ms < 300), `no start paid a model change: ${second}`);
 });
+
+test("extras still starting during a model switch come up on the new model", async (t) => {
+  const box = sandbox(t, { FAKE_INIT_DELAY_MS: "400", FAKE_CONFIG_DELAY_MS: "200" });
+  const vibe = makeCore(t, box);
+  await burst(vibe, model(), ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2);
+  // Switch while the extras are still starting on the old model.
+  await vibe.prewarm({ model: model("fake-two") });
+  await until(() => vibe.pool["extras"].length === 2 && vibe.pool["extras"].every((extra) => extra.value?.applied?.model === "fake-two"), 10000);
+});

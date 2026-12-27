@@ -656,7 +656,12 @@ export class VibePool {
       this.refillTimer = undefined;
       while (!this.closed && this.extras.length < this.extraTarget) {
         const extra: { pending: Promise<Worker | Proc | undefined>; value?: Worker | Proc } = { pending: Promise.resolve(undefined) };
-        extra.pending = this.makeWarm(this.lastWarm).then((value) => (extra.value = value), (error) => {
+        extra.pending = this.makeWarm(this.lastWarm).then((value) => {
+          extra.value = value;
+          // A model or thinking switch while it started: catch up now.
+          this.reconfigureExtras();
+          return extra.value ? value : extra.pending;
+        }, (error) => {
           this.log("warm.error", { message: String(error?.message ?? error) });
           this.extras = this.extras.filter((other) => other !== extra);
           return undefined;
