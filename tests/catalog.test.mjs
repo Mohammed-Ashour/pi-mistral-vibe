@@ -56,7 +56,7 @@ test("discovery reads Vibe's catalog cache without spawning and caches it on dis
   const file = core.cacheFile(box.env);
   assert.ok(existsSync(file));
   const host = models.map((m) => core.toHostModel(m, "mistral-vibe"));
-  assert.equal(host[0].contextWindow, 262144);
+  assert.equal(host[0].contextWindow, core.hostContextWindow(262144), "reported below Vibe's window");
   assert.deepEqual(host[1].input, ["text"]);
   assert.equal(host[0].thinkingLevelMap.off, "none");
   // A fresh disk cache wins over the catalog until its TTL.
@@ -148,4 +148,17 @@ test("scripts/refresh-models.mjs fails instead of reporting an old cache when Vi
   const run = spawnSync(process.execPath, [script], { env: box.env, encoding: "utf8" });
   assert.equal(run.status, 1);
   assert.match(run.stderr, /Could not (refresh|list)/);
+});
+
+test("the reported context window makes Pi compact before Vibe does", () => {
+  for (const window of [32_000, 96_000, 128_000, 200_000, 262_144, 1_000_000]) {
+    const vibe = core.maxCompactThreshold(window);
+    const host = core.hostContextWindow(window);
+    assert.ok(host <= window, `${window}: never larger than the real window`);
+    const piTrigger = host - 16_384; // Pi's default compaction.reserveTokens
+    assert.ok(piTrigger + 8_192 <= vibe, `${window}: Pi (${piTrigger}) compacts at least 8k before Vibe (${vibe})`);
+  }
+  assert.equal(core.hostContextWindow(32_000), 32_000, "small windows: Vibe keeps a quarter free, no change");
+  assert.equal(core.hostContextWindow(128_000), 112_192);
+  assert.equal(core.toHostModel({ id: "m", name: "m", levels: [], contextWindow: 128_000 }, "p").contextWindow, 112_192);
 });
