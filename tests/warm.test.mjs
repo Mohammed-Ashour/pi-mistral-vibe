@@ -215,3 +215,56 @@ for (const [label, hints, tools, expected] of [
     assert.deepEqual(listed, expected);
   });
 }
+
+// A burst: several conversations start at once (a batch of subagents). Each gets its own process.
+const burst = async (vibe, m, keys) => {
+  const timed = keys.map(async (key) => {
+    const started = Date.now();
+    await call(vibe, m, [user(key)], { sessionId: key });
+    return Date.now() - started;
+  });
+  return Promise.all(timed);
+};
+
+test("after a burst of cold starts, the pool keeps that many extra spares, so the next burst starts warm", async (t) => {
+  const box = sandbox(t, { FAKE_INIT_DELAY_MS: "300" });
+  const vibe = makeCore(t, box);
+  const m = model();
+  await vibe.prewarm({ model: m });
+  const first = await burst(vibe, m, ["a", "b", "c"]);
+  assert.equal(first.filter((ms) => ms >= 300).length, 2, `one turn took the spare and two waited for a start-up: ${first}`);
+  await until(() => vibe.pool.extraSpares === 2 && box.events("sessionNew").length >= 6);
+  const second = await burst(vibe, m, ["d", "e", "f"]);
+  assert.ok(second.every((ms) => ms < 300), `every turn of the second burst started warm: ${second}`);
+});
+
+test("extra spares stay within MISTRAL_VIBE_SPARES, and 1 keeps only the usual spare", async (t) => {
+  const box = sandbox(t, { MISTRAL_VIBE_SPARES: "2" });
+  const vibe = makeCore(t, box);
+  const m = model();
+  await burst(vibe, m, ["a", "b", "c", "d"]);
+  await until(() => vibe.pool.extraSpares === 1);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vibe.pool.extraSpares, 1, "capped at one extra beyond the usual spare");
+
+  const single = sandbox(t, { MISTRAL_VIBE_SPARES: "1" });
+  const plain = makeCore(t, single);
+  await burst(plain, m, ["a", "b", "c"]);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(plain.pool.extraSpares, 0);
+});
+
+test("extra spares unused for a while are stopped, and the spare switch turns them off too", async (t) => {
+  const box = sandbox(t);
+  const vibe = makeCore(t, box, { extraIdleMs: 100 });
+  const m = model();
+  await burst(vibe, m, ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2);
+  await until(() => vibe.pool.extraSpares === 0, 3000);
+
+  const off = sandbox(t);
+  const noSpare = makeCore(t, off, { spare: false });
+  await burst(noSpare, m, ["a", "b", "c"]);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(noSpare.pool.extraSpares, 0);
+});
