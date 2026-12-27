@@ -21,3 +21,21 @@ jobs:
         run: npm i -g @earendil-works/pi-coding-agent typescript@7.0.2
       - name: Tests and type check
         run: scripts/test.sh
+  roam:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Pi Roam (development dependency) and TypeScript
+        run: |
+          npm install --no-package-lock --no-audit --no-fund
+          npm i -g typescript@7.0.2
+      # ROAM_STRICT: a missing Pi Roam runtime or tsc fails the job instead of skipping.
+      - name: Roam plugin check, type check (tsconfig.json) and tests
+        run: tests/roam.sh
+        env:
+          ROAM_STRICT: "1"
+          PI_ROAM_MODULES: node_modules
