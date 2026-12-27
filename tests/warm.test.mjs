@@ -268,3 +268,32 @@ test("extra spares unused for a while are stopped, and the spare switch turns th
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(noSpare.pool.extraSpares, 0);
 });
+
+test("a ready extra is taken before a usual spare that is still reconfiguring", async (t) => {
+  const box = sandbox(t, { FAKE_CONFIG_DELAY_MS: "800" });
+  const vibe = makeCore(t, box);
+  const m = model();
+  await burst(vibe, m, ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2);
+  await new Promise((r) => setTimeout(r, 2000));
+  void vibe.prewarm({ model: model("fake-two") });
+  const started = Date.now();
+  await call(vibe, m, [user("next")], { sessionId: "d" });
+  assert.ok(Date.now() - started < 700, `took ${Date.now() - started} ms; a ready extra was idle`);
+});
+
+test("conversations that take the usual spare don't keep unused extras alive", async (t) => {
+  const box = sandbox(t);
+  const vibe = makeCore(t, box, { extraIdleMs: 400 });
+  const m = model();
+  await burst(vibe, m, ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2);
+  const since = Date.now();
+  for (const key of ["d", "e", "f", "g"]) {
+    await until(() => vibe.pool.processCount >= 1);
+    await call(vibe, m, [user(key)], { sessionId: key });
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  await until(() => vibe.pool.extraSpares === 0, 3000);
+  assert.ok(Date.now() - since < 1500, "extras expired on their own schedule");
+});
