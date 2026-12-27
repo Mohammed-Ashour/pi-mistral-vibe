@@ -2,7 +2,7 @@
 // second bundled pi-ai), plus the prewarm decision from the session's model settings.
 import * as ai from "@earendil-works/pi-roam/v1/worker";
 import {
-  BASE_URL, createVibeCore, discoverModels, findVibeAcp, knownModels, readHints, toHostModel,
+  BASE_URL, createVibeCore, discoverModels, findVibeAcp, knownModels, toHostModel,
   type CoreOptions, type HostApi, type ModelLike, type ThinkingLevel, type VibeCore,
 } from "../core/index.ts";
 
@@ -74,13 +74,8 @@ export function createRoamRuntime(options: CoreOptions = {}): RoamRuntime {
       if (key === warmed) return;
       warmed = key;
       const info = knownModels(env).find((m) => m.id === choice.model) ?? { id: choice.model, name: choice.model, levels: [] };
-      const hints = readHints(env);
-      void core.prewarm({
-        model: toHostModel(info, PROVIDER_ID),
-        reasoning: choice.thinking as ThinkingLevel,
-        // Roam's tools are known only at the first request: start from the last set seen.
-        tools: hints.tools,
-      }).catch(() => undefined);
+      // Roam's tools are known only at the first request: no tools here, so the core uses the last set seen.
+      void core.prewarm({ model: toHostModel(info, PROVIDER_ID), reasoning: choice.thinking as ThinkingLevel }).catch(() => undefined);
     },
     close: () => core.close(),
   };

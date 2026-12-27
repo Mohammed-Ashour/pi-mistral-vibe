@@ -9,7 +9,7 @@
 import { appendFileSync } from "node:fs";
 import { isAbortError } from "./acp.ts";
 import { MAX_TOOLS, projectTools, type BridgeTool } from "./bridge.ts";
-import { hostLevel, knownModels, resolveThinking, writeHints } from "./discovery.ts";
+import { hostLevel, knownModels, readHints, resolveThinking, writeHints } from "./discovery.ts";
 import { maxCompactThreshold } from "./home.ts";
 import { VibePool, type PoolOptions, type Stage } from "./pool.ts";
 import { fingerprint, textOf } from "./transcript.ts";
@@ -64,6 +64,7 @@ export function thinkingNotice(model: Pick<ModelLike, "name" | "id" | "reasoning
 export interface WarmInput {
   model?: ModelLike;
   reasoning?: ThinkingLevel;
+  /** The host's tools. Omitted: the last set a turn used (persisted hints); an empty array means none. */
   tools?: readonly ToolDef[];
   key?: string;
 }
@@ -294,10 +295,13 @@ export function createVibeCore(host: HostApi, options: CoreOptions = {}): VibeCo
     streamSimple,
     prewarm: async (input = {}) => {
       const model = input.model;
+      // A host that learns its tools only at the first request (Roam) starts from the last set seen.
+      const hinted = input.tools ? undefined : readHints(env).tools;
+      const tools = input.tools ?? (Array.isArray(hinted) ? (hinted as readonly ToolDef[]) : undefined);
       await pool.prewarm({
         ...(model ? { model: model.id, thinking: resolveThinking(model, input.reasoning) } : {}),
         ...(mode ? { mode } : {}),
-        ...(input.tools ? { tools: projectTools(input.tools) } : {}),
+        ...(tools ? { tools: projectTools(tools) } : {}),
         ...(input.key ? { key: input.key } : {}),
       });
     },

@@ -1,7 +1,7 @@
 // Warm path: prewarm, spare process, idle reap with resume, background account check, no fixed sleeps.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdirSync, readdirSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { call, collect, core, makeCore, model, result, sandbox, system, textOf, tool, toolCalls, user } from "./helpers.mjs";
 
@@ -180,5 +180,24 @@ for (const outcome of ["fails", "succeeds"]) {
     assert.equal(pool.warmValue, r);
     await pool.prewarm();
     assert.equal(starts.length, 2, "another prewarm reuses R instead of spawning");
+  });
+}
+
+// DM-04: the core owns the warm-hint fallback; an explicit empty tool set stays "no tools".
+for (const [label, hints, tools, expected] of [
+  ["persisted tool hints are used when prewarm gets no tools", { tools: [tool("hinted_read")] }, undefined, ["hinted_read"]],
+  ["no hints and no tools prewarm with no host tools", undefined, undefined, []],
+  ["an explicit empty tool set is not replaced by hints", { tools: [tool("hinted_read")] }, [], []],
+]) {
+  test(`prewarm: ${label}`, async (t) => {
+    const box = sandbox(t);
+    if (hints) {
+      mkdirSync(box.env.MISTRAL_VIBE_CACHE_DIR, { recursive: true });
+      writeFileSync(join(box.env.MISTRAL_VIBE_CACHE_DIR, "warm.json"), JSON.stringify(hints));
+    }
+    const vibe = makeCore(t, box, { spare: false });
+    await vibe.prewarm({ model: model(), reasoning: "low", ...(tools ? { tools } : {}) });
+    const listed = box.events("listed")[0].tools.filter((name) => !["call_tool", "bridge_poll_result"].includes(name));
+    assert.deepEqual(listed, expected);
   });
 }
