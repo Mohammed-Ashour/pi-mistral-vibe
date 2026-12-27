@@ -9,7 +9,7 @@ Mistral Vibe's models in [Pi](https://pi.dev) and Pi Roam, through the local `vi
 Sign in to Mistral Vibe once by running `vibe`, and make sure `vibe-acp` is on `PATH` or in `~/.local/bin`. Then:
 
 ```bash
-pi install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.4
+pi install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.5
 ```
 
 In Pi, run `/reload` and pick a `mistral-vibe` model with `/model`. For Pi Roam, and for replacing pi-vibe-acp, see [Install details](#install-details).
@@ -66,7 +66,7 @@ Headless Pi (`pi -p`, JSON mode, CI) does not refresh the model list; it reads t
 Pi:
 
 ```bash
-pi install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.4
+pi install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.5
 # then /reload in pi and pick a mistral-vibe model with /model
 ```
 
@@ -75,7 +75,7 @@ Pi Roam (the app's CLI is inside the app bundle; Roam builds only `roam/`, liste
 ```bash
 ROAM="/Applications/Pi Roam.app/Contents/Resources/runtime"
 "$ROAM/node/bin/node" "$ROAM/pi-roam/node_modules/@earendil-works/pi-roam/dist/pi-roam.js" \
-  plugin install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.4 --yes
+  plugin install git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.5 --yes
 ```
 
 To upgrade, install the new tag the same way (`pi install` and `pi-roam plugin install` replace the pinned ref). Installing or updating the Roam plugin reloads Pi Roam, which ends any run in progress there.
