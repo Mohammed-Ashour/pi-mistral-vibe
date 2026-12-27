@@ -259,6 +259,25 @@ test("without a composed prompt from the host, later system updates are still se
   assert.match(replay, /<system_update>[\s\S]*LATE-RULE/);
 });
 
+test("without a composed prompt from the host, a system update before the last answer survives a rebuild", async (t) => {
+  const box = sandbox(t);
+  const { getCurrentSystemPrompt, ...noComposer } = host;
+  const vibe = makeCore(t, box, { spare: false }, noComposer);
+  const m = model();
+  const sys = system("BASE-ONLY");
+  const a = user("one");
+  const r1 = await call(vibe, m, [sys, a]);
+  const patch = { role: "system", content: "", sections: { rules: "<rules>HISTORIC-RULE</rules>" }, timestamp: Date.now() };
+  // The patch sits before the (edited) assistant answer, so it is history, not trailing.
+  const edited = { ...r1.message, content: [{ type: "text", text: "something else" }] };
+  await call(vibe, m, [sys, a, patch, edited, user("two")]);
+  const replay = box.events("prompt").at(-1).text;
+  assert.match(replay, /<conversation_so_far>/, "a real replay");
+  assert.equal(replay.split("BASE-ONLY").length - 1, 1);
+  assert.equal(replay.split("HISTORIC-RULE").length - 1, 1, "the historical patch is sent exactly once");
+  assert.match(replay, /<user>\none[\s\S]*<system_update>[\s\S]*HISTORIC-RULE[\s\S]*<\/system_update>[\s\S]*something else/, "at its original place");
+});
+
 test("a section patched twice before a rebuild is not resent with its older value", async (t) => {
   const box = sandbox(t);
   const vibe = makeCore(t, box, { spare: false });

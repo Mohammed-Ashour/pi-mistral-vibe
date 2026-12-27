@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { aliases, DIRECT_CONFLICT, DIRECT_GATE_EXIT, directInterpreter, launcher } from "./direct.ts";
 import { AcpClosedError, AcpConnection, abortError, type AcpConfigOption, type AcpContent, type AcpPromptResult, type AcpUpdate } from "./acp.ts";
 import {
-  Bridge, bridgeToolOf, metaToolName, toolFingerprint, type BridgeResult, type BridgeTool, type McpContent, type Park, type ToolCallInfo,
+  Bridge, bridgeToolOf, mergeCallInfo, metaToolName, toolFingerprint, type BridgeResult, type BridgeTool, type McpContent, type Park, type ToolCallInfo,
 } from "./bridge.ts";
 import { cacheDir, findVibeAcp, makeTempDir, removeTree, removeTreesAfterExit, resolveVibeHome, stageHome, sweepStaleTemp, vibeEnv, type StagedHome } from "./home.ts";
 import {
@@ -151,6 +151,8 @@ interface Proc {
   ready: Promise<void>;
   authenticated?: boolean;
   dead: boolean;
+  /** The agent reports structured tool names (Vibe 3.x `_meta.tool_name`), so a title alone no longer identifies a bridged call. */
+  structuredNames?: boolean;
 }
 
 interface PromptState { done: boolean; result?: AcpPromptResult; error?: Error; cancelSent?: boolean }
@@ -242,6 +244,8 @@ export class VibePool {
   private home: StagedHome | undefined;
   private warm: Promise<Worker | Proc | undefined> | undefined;
   private warmValue: Worker | Proc | undefined;
+  /** Bumped whenever the warm slot is taken or replaced: an older completion must not touch a newer spare. */
+  private warmGen = 0;
   private warmTimer: ReturnType<typeof setTimeout> | undefined;
   private lastWarm: WarmRequest = {};
   private readonly workers = new Map<string, Worker>();
@@ -440,11 +444,15 @@ export class VibePool {
         known = worker.calls.get(id);
       }
     }
-    const info: ToolCallInfo = { ...known, ...own };
+    if (own.toolName && worker) worker.proc.structuredNames = true;
+    const offers = (name: string) => worker?.proc.bridge?.offers(name) === true;
+    const info = mergeCallInfo(known, own, offers);
     // Without Vibe's structured name only the title identifies the call, and a native tool's title is
-    // free text (a bash command, say). Then the name must also be a tool this bridge offers.
+    // free text (a bash command, say). Then the name must also be a tool this bridge offers, and the
+    // agent must be one that never sends structured names: one that does names its bridged calls, so a
+    // title-only request from it is not one of ours.
     const named = bridgeToolOf(info);
-    const bridged = named && (info.toolName || worker?.proc.bridge?.offers(named)) ? named : undefined;
+    const bridged = named && (info.toolName || (offers(named) && !worker?.proc.structuredNames)) ? named : undefined;
     const options: { optionId: string; kind?: string }[] = Array.isArray(params?.options) ? params.options : [];
     const allow = (bridged ? options.find((o) => o.optionId === "allow_always") : undefined) ?? options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind?.startsWith("allow"));
     const label = info.toolName ?? info.title ?? id ?? "unknown tool";
@@ -477,12 +485,10 @@ export class VibePool {
     if (this.warm) {
       jobs.push(this.reconfigureWarm());
     } else if (!live && (this.spareOn || this.workers.size === 0)) {
-      this.warm = this.makeWarm(this.lastWarm).then((value) => {
-        this.warmValue = value;
-        return value;
-      }, (error) => {
+      const gen = ++this.warmGen;
+      this.warm = this.makeWarm(this.lastWarm).then((value) => this.settleSpare(gen, value), (error) => {
         this.log("warm.error", { message: String(error?.message ?? error) });
-        this.warm = undefined;
+        if (gen === this.warmGen) this.clearWarm();
         return undefined;
       });
       jobs.push(this.warm);
@@ -494,26 +500,43 @@ export class VibePool {
   private reconfigureWarm(): Promise<void> {
     const pending = this.warm;
     if (!pending) return Promise.resolve();
+    const taken = this.warmGen;
     return pending.then(async (value) => {
-      if (!value || this.closed || this.warm !== pending) return;
+      if (!value || this.closed || this.warm !== pending || this.warmGen !== taken) return;
       if ("sessionId" in value) {
         if (this.lastWarm.tools && !value.proc.bridge.listedTools) value.proc.bridge.setTools(value.proc.direct ? aliases(this.lastWarm.tools) : this.lastWarm.tools);
         await this.configure(value, this.lastWarm).catch(() => undefined);
       } else if (this.lastWarm.model) {
-        const primed = this.primeSession(value, this.lastWarm).then((worker) => (this.warmValue = worker), (error) => this.dropSpare(value, error));
+        const gen = ++this.warmGen;
+        const primed = this.primeSession(value, this.lastWarm).then((worker) => this.settleSpare(gen, worker), (error) => this.dropSpare(value, error, gen));
         this.warm = primed;
         await primed;
       }
     });
   }
 
-  /** A spare that failed to prime is killed and forgotten, so the next prewarm starts a fresh one. */
-  private dropSpare(value: Worker | Proc, error: unknown): undefined {
+  /** A primed spare is the slot's value, unless the slot was taken or replaced meanwhile. */
+  private settleSpare<T extends Worker | Proc>(gen: number, value: T): T {
+    if (gen === this.warmGen) this.warmValue = value;
+    return value;
+  }
+
+  /**
+   * A spare that failed to prime is killed and forgotten, so the next prewarm starts a fresh one.
+   * With `gen` from an older slot, only the process goes: a newer spare stays tracked.
+   */
+  private dropSpare(value: Worker | Proc, error: unknown, gen = this.warmGen): undefined {
     this.log("warm.error", { message: String((error as Error)?.message ?? error) });
     void this.killProc(procOf(value));
+    if (gen === this.warmGen) this.clearWarm();
+    return undefined;
+  }
+
+  /** Empty the warm slot (a new generation). */
+  private clearWarm(): void {
+    this.warmGen++;
     this.warm = undefined;
     this.warmValue = undefined;
-    return undefined;
   }
 
   private async makeWarm(request: WarmRequest): Promise<Worker | Proc> {
@@ -548,6 +571,7 @@ export class VibePool {
   private offerSpare(value: Worker | Proc): void {
     const proc = procOf(value);
     if (this.closed || proc.dead || this.warm || this.stale(proc)) { void this.killProc(proc); return; }
+    this.warmGen++;
     this.warm = Promise.resolve(value);
     this.warmValue = value;
   }
@@ -559,8 +583,7 @@ export class VibePool {
   private async takeWarm(signal?: AbortSignal): Promise<Worker | Proc> {
     signal?.throwIfAborted();
     const pending = this.warm;
-    this.warm = undefined;
-    this.warmValue = undefined;
+    this.clearWarm();
     const fresh = () => this.startProc();
     const candidate: Promise<Worker | Proc> = pending
       ? pending.then((value) => {
@@ -636,9 +659,10 @@ export class VibePool {
     await this.closeSession(worker);
     if (this.spareOn && !this.warm && !this.closed && !this.stale(worker.proc)) {
       const proc = worker.proc;
+      const gen = ++this.warmGen;
       const primed = (this.lastWarm.model ? this.primeSession(proc, this.lastWarm) : Promise.resolve(proc)).then(
-        (value) => (this.warmValue = value),
-        (error) => this.dropSpare(proc, error),
+        (value) => this.settleSpare(gen, value),
+        (error) => this.dropSpare(proc, error, gen),
       );
       this.warm = primed;
     } else {
@@ -683,8 +707,7 @@ export class VibePool {
     // With nothing left to serve, the spare goes too.
     if (this.workers.size === 0 && this.warm) {
       const warm = this.warm;
-      this.warm = undefined;
-      this.warmValue = undefined;
+      this.clearWarm();
       const value = await warm;
       if (value) await this.killProc(procOf(value));
     }
@@ -731,8 +754,7 @@ export class VibePool {
     this.workers.clear();
     this.snapshots.clear();
     this.seeds.clear();
-    this.warm = undefined;
-    this.warmValue = undefined;
+    this.clearWarm();
     if (process.env.MISTRAL_VIBE_EXIT_WAIT === "1") {
       await Promise.allSettled([...this.procs].map((proc) => this.killProc(proc)));
       this.home?.dispose();
@@ -812,7 +834,8 @@ export class VibePool {
       const id = update.toolCallId;
       const seen = id ? worker.calls.get(id) : undefined;
       const toolName = metaToolName(update);
-      const info: ToolCallInfo = { ...seen, ...(title.trim() ? { title } : {}), ...(toolName ? { toolName } : {}) };
+      if (toolName) worker.proc.structuredNames = true;
+      const info = mergeCallInfo(seen, { ...(title.trim() ? { title } : {}), ...(toolName ? { toolName } : {}) }, (name) => worker.proc.bridge.offers(name));
       if (id) worker.calls.set(id, info);
       const bridged = bridgeToolOf(info) !== undefined;
       const finished = update.status === "completed" || update.status === "failed";

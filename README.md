@@ -134,7 +134,7 @@ tests/roam.sh                                     # Roam plugin check, type chec
 MISTRAL_VIBE_LIVE=1 node tests/live-smoke.mjs     # tiny prompts and one file read, real vibe-acp
 ```
 
-`tests/roam.sh` copies the folder to a temp directory and links the app's `node_modules` there, so this folder never gets a `node_modules`. The live smoke test copies `~/.vibe`'s top-level files into a temp folder and never writes to `~/.vibe`. Its last step asks Vibe to read a file and fails unless the read reaches the host as a tool call and Vibe's session journal holds no `runtime_builtin` call. Numbers are in `BENCHMARK.md`.
+`tests/roam.sh` copies the folder to a temp directory and links the app's `node_modules` there, so this folder never gets a `node_modules`. CI runs it on Ubuntu against the npm-installed development dependency instead (`PI_ROAM_MODULES=node_modules ROAM_STRICT=1`; strict mode fails when Pi Roam or `tsc` is missing). The live smoke test copies `~/.vibe`'s top-level files into a temp folder and never writes to `~/.vibe`. Its last step asks Vibe to read a file and fails unless the read reaches the host as a tool call, Vibe's reply gives the file's secret word, and at least one session journal was read and holds no `runtime_builtin` call. The temp folder is removed on every exit path. Numbers are in `BENCHMARK.md`.
 
 ## Security
 

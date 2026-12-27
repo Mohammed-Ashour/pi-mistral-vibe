@@ -1,9 +1,9 @@
 // Warm path: prewarm, spare process, idle reap with resume, background account check, no fixed sleeps.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdirSync, readdirSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { call, collect, makeCore, model, result, sandbox, system, textOf, tool, toolCalls, user } from "./helpers.mjs";
+import { call, collect, core, makeCore, model, result, sandbox, system, textOf, tool, toolCalls, user } from "./helpers.mjs";
 
 const until = async (check, ms = 10000) => {
   const end = Date.now() + ms;
@@ -147,3 +147,57 @@ test("closing during start-up spawns nothing later and leaves no temp folders", 
   assert.equal(events.at(-1).type, "error");
   assert.deepEqual(readdirSync(temp), []);
 });
+
+// MC-002: an older warm-up that completes after a newer spare was installed must not touch the newer one.
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+const fakeProc = (name) => ({ name, dead: false, direct: false, cwd: join("/nonexistent-mistral-vibe", name), conn: { close: async () => {} }, bridge: { close: async () => {} } });
+
+for (const outcome of ["fails", "succeeds"]) {
+  test(`an older warm-up that ${outcome} after a newer spare started leaves the newer spare tracked`, async (t) => {
+    const pool = new core.VibePool({ spare: true, spareDelayMs: 0, env: { ...process.env, MISTRAL_VIBE_SPARE: "1" } });
+    t.after(() => pool.close());
+    const starts = [];
+    pool.makeWarm = () => { const d = deferred(); starts.push(d); return d.promise; };
+    pool.startProc = async () => fakeProc("fresh");
+    void pool.prewarm();
+    const taking = pool.takeWarm(); // a turn takes warm-up P while it is still starting
+    void pool.prewarm(); // replacement R enters the slot
+    assert.equal(starts.length, 2);
+    const p = fakeProc("P");
+    if (outcome === "fails") starts[0].reject(new Error("P failed"));
+    else starts[0].resolve(p);
+    const taken = await taking;
+    assert.equal(taken.name, outcome === "fails" ? "fresh" : "P");
+    assert.ok(pool.warm, "R is still the warm slot");
+    assert.equal(pool.warmValue, undefined, "P is not recorded as the spare");
+    const r = fakeProc("R");
+    starts[1].resolve(r);
+    await pool.warm;
+    assert.equal(pool.warmValue, r);
+    await pool.prewarm();
+    assert.equal(starts.length, 2, "another prewarm reuses R instead of spawning");
+  });
+}
+
+// DM-04: the core owns the warm-hint fallback; an explicit empty tool set stays "no tools".
+for (const [label, hints, tools, expected] of [
+  ["persisted tool hints are used when prewarm gets no tools", { tools: [tool("hinted_read")] }, undefined, ["hinted_read"]],
+  ["no hints and no tools prewarm with no host tools", undefined, undefined, []],
+  ["an explicit empty tool set is not replaced by hints", { tools: [tool("hinted_read")] }, [], []],
+]) {
+  test(`prewarm: ${label}`, async (t) => {
+    const box = sandbox(t);
+    if (hints) {
+      mkdirSync(box.env.MISTRAL_VIBE_CACHE_DIR, { recursive: true });
+      writeFileSync(join(box.env.MISTRAL_VIBE_CACHE_DIR, "warm.json"), JSON.stringify(hints));
+    }
+    const vibe = makeCore(t, box, { spare: false });
+    await vibe.prewarm({ model: model(), reasoning: "low", ...(tools ? { tools } : {}) });
+    const listed = box.events("listed")[0].tools.filter((name) => !["call_tool", "bridge_poll_result"].includes(name));
+    assert.deepEqual(listed, expected);
+  });
+}

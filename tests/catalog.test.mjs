@@ -180,3 +180,24 @@ test("close() does not wait for a slow Vibe shutdown, and the reaper still remov
   while (existsSync(home) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
   assert.ok(!existsSync(home), "removed after Vibe exits");
 });
+
+test("malformed cached model entries are skipped; an all-invalid cache falls back cleanly", (t) => {
+  const box = sandbox(t);
+  mkdirSync(box.env.MISTRAL_VIBE_CACHE_DIR, { recursive: true });
+  const file = join(box.env.MISTRAL_VIBE_CACHE_DIR, "models.json");
+  const bad = [
+    { id: "null-level", name: "Null level", levels: [null] },
+    { id: "object-level", name: "Object level", levels: [{}] },
+    { id: "no-name", levels: ["low"] },
+    { id: "string-window", name: "String window", levels: ["low"], contextWindow: "128000" },
+    { id: "nan-window", name: "NaN window", levels: ["low"], contextWindow: null },
+    { id: "string-vision", name: "String vision", levels: ["low"], vision: "yes" },
+  ];
+  writeFileSync(file, JSON.stringify({ at: Date.now(), source: "test", models: [{ id: "good", name: "Good", levels: ["low", "high"], contextWindow: 128000, vision: true }, ...bad] }));
+  const models = core.knownModels(box.env);
+  assert.deepEqual(models.map((m) => m.id), ["good"]);
+  assert.deepEqual(models.map((m) => core.toHostModel(m, "mistral-vibe").id), ["good"]);
+  writeFileSync(file, JSON.stringify({ at: Date.now(), source: "test", models: bad }));
+  assert.equal(core.readCache(file), undefined);
+  assert.deepEqual(core.knownModels(box.env), [], "no valid entry: the (empty) Vibe catalog fallback, no throw");
+});

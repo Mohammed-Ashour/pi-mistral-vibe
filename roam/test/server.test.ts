@@ -51,3 +51,36 @@ test("an empty cache plus failed discovery is a failed catalog without the raw e
     });
   } finally { await k.close(); }
 });
+
+test("a forced refresh while a background refresh runs is not folded into it: a forced one follows", async () => {
+  const forces: boolean[] = [];
+  const gates: (() => void)[] = [];
+  const discovery: Discovery = {
+    initial: () => ({ models: [fake], at: 1 }),
+    refresh: async (force) => {
+      forces.push(force);
+      await new Promise<void>((resolve) => gates.push(resolve));
+      return force ? [fake, { ...fake, id: "fake-forced", name: "Fake Forced" }] : [fake];
+    },
+  };
+  const k = await kindServer({ name: vibePlugin.name, root: ROOT, server: createServer(discovery) }, VibeModels, context);
+  try {
+    const owner = await k.person("Owner");
+    const thing = await k.thingIn(k.pi);
+    await k.role(k.pi, thing, { kind: "person", person: owner.person }, "admin"); // refreshModels is Manage only
+    await k.holding(owner, k.pi, thing, async (ref, ctx) => {
+      await until(ref.models, (value) => value.rows.length === 1, within("cached models", ctx));
+      assert.deepEqual(forces, [false], "the start-up refresh is running");
+      const first = ref.refreshModels!({}, ctx);
+      const second = ref.refreshModels!({}, ctx);
+      gates.shift()!();
+      const start = Date.now();
+      while (forces.length < 2 && Date.now() - start < 5000) await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(forces, [false, true], "one forced discovery follows the background one");
+      gates.shift()!();
+      await Promise.all([first, second]);
+      assert.deepEqual(forces, [false, true], "both forced requests shared it");
+      await until(ref.models, (value) => value.rows.some((row) => row.model === "fake-forced"), within("forced result", ctx));
+    });
+  } finally { await k.close(); }
+});

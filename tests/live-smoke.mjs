@@ -8,47 +8,19 @@
 // host-tools check: Vibe is asked to read a file, the read must reach the host as a bridged tool call,
 // and Vibe's session journals must hold no `runtime_builtin` call (its own tools never ran).
 // It never writes to ~/.vibe: top-level files are copied into a private temp source home (the core
-// then stages its own home from that copy), the cwd is a temp folder, and both are removed at the
-// end. Nothing secret is printed. Not part of test.sh.
+// then stages its own home from that copy), the cwd is a temp folder, and both are removed on every
+// exit path (the model is checked before anything is copied). Nothing secret is printed. Not part of
+// test.sh; tests/live-smoke.test.mjs covers its cleanup and evidence checks without a model.
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { core, host } from "./helpers.mjs";
 
-if (process.env.MISTRAL_VIBE_LIVE !== "1") {
-  console.log("Set MISTRAL_VIBE_LIVE=1 to run the live smoke test (it sends four tiny prompts).");
-  process.exit(0);
-}
-const opt = (name, fallback) => {
-  const index = process.argv.indexOf(name);
-  return index > 0 ? process.argv[index + 1] : fallback;
-};
-const modelId = opt("--model", "mistral-5-0-nano");
-const thinking = opt("--thinking", "low");
-
-const root = mkdtempSync(join(tmpdir(), "mistral-vibe-live-"));
-const source = join(root, "vibe-source");
-const cwd = join(root, "cwd");
-mkdirSync(source, { mode: 0o700 });
-mkdirSync(cwd);
-const real = process.env.VIBE_HOME || join(homedir(), ".vibe");
-for (const name of readdirSync(real)) {
-  const from = join(real, name);
-  if (statSync(from).isFile() && !name.endsWith(".lock")) copyFileSync(from, join(source, name));
-}
-process.chdir(cwd);
-const env = { ...process.env, VIBE_HOME: source, MISTRAL_VIBE_CACHE_DIR: join(root, "cache") };
-
-const info = core.knownModels(env).find((m) => m.id === modelId);
-if (!info) {
-  console.error(`Model ${modelId} is not in Vibe's model catalog cache.`);
-  process.exit(1);
-}
-const model = core.toHostModel(info, "mistral-vibe");
 const tokens = ({ input, output, cacheRead }) => ({ input, output, cacheRead });
 const user = (content) => ({ role: "user", content, timestamp: Date.now() });
 
-async function timedTurn(vibe, messages, key) {
+async function timedTurn(vibe, model, thinking, messages, key) {
   const started = performance.now();
   let first;
   let last;
@@ -60,35 +32,91 @@ async function timedTurn(vibe, messages, key) {
   return { first: Math.round(first ?? NaN), total: Math.round(performance.now() - started), message: last.message };
 }
 
-/** `runtime_builtin_tool_call` records in Vibe's session journals under `dir`. */
-function countBuiltins(dir) {
+/**
+ * `runtime_builtin_tool_call` records in Vibe's session journals under `dir`, and how many journals
+ * were read. Only a missing `dir` counts as "no sessions"; any other read failure throws.
+ */
+export function countBuiltins(dir) {
   let count = 0;
+  let journals = 0;
   const walk = (path) => {
     for (const name of readdirSync(path)) {
       const child = join(path, name);
-      let info;
-      try { info = statSync(child); } catch { continue; }
+      const info = statSync(child);
       if (info.isDirectory()) walk(child);
       else if (name.endsWith(".jsonl") && relative(dir, child).includes("journal")) {
         count += readFileSync(child, "utf8").split('"type":"runtime_builtin_tool_call"').length - 1;
+        journals++;
       }
     }
   };
-  try { walk(dir); } catch { /* no sessions */ }
-  return count;
+  try {
+    walk(dir);
+  } catch (error) {
+    if (!(error?.code === "ENOENT" && error.path === dir)) throw error;
+  }
+  return { count, journals };
 }
 
-const results = {};
-let transcript = [];
-let point;
-const turns = [];
-const debug = (event, data) => { if (event === "turn") turns.push(data?.path); };
-try {
+/** The host-tools check: the read reached the host, a journal shows no Vibe tool ran, and the answer is right. */
+export function checkHostTools({ bridgedCalls, journals, runtimeBuiltinCalls, answered }) {
+  if (!bridgedCalls.includes("read")) throw new Error(`the read did not reach the host as a tool call: ${JSON.stringify(bridgedCalls)}`);
+  if (journals === 0) throw new Error("no Vibe session journal was found, so nothing shows that Vibe's own tools never ran");
+  if (runtimeBuiltinCalls !== 0) throw new Error(`Vibe ran or tried ${runtimeBuiltinCalls} of its own tools (runtime_builtin)`);
+  if (!answered) throw new Error("Vibe's final reply did not give the secret word from the file");
+}
+
+export async function main(argv = process.argv) {
+  if (process.env.MISTRAL_VIBE_LIVE !== "1") {
+    console.log("Set MISTRAL_VIBE_LIVE=1 to run the live smoke test (it sends four tiny prompts).");
+    return 0;
+  }
+  const opt = (name, fallback) => {
+    const index = argv.indexOf(name);
+    return index > 0 ? argv[index + 1] : fallback;
+  };
+  const modelId = opt("--model", "mistral-5-0-nano");
+  const thinking = opt("--thinking", "low");
+  const real = process.env.VIBE_HOME || join(homedir(), ".vibe");
+  // Checked against the real home's public catalog (read only) before any file is copied.
+  const info = (core.readVibeCatalog(real) ?? []).find((m) => m.id === modelId);
+  if (!info) {
+    console.error(`Model ${modelId} is not in Vibe's model catalog cache.`);
+    return 1;
+  }
+  const model = core.toHostModel(info, "mistral-vibe");
+  const root = mkdtempSync(join(tmpdir(), "mistral-vibe-live-"));
+  const started = process.cwd();
+  try {
+    return await run({ root, real, model, modelId, thinking });
+  } finally {
+    process.chdir(started);
+    core.removeTree(root);
+  }
+}
+
+async function run({ root, real, model, modelId, thinking }) {
+  const source = join(root, "vibe-source");
+  const cwd = join(root, "cwd");
+  mkdirSync(source, { mode: 0o700 });
+  mkdirSync(cwd);
+  for (const name of readdirSync(real)) {
+    const from = join(real, name);
+    if (statSync(from).isFile() && !name.endsWith(".lock")) copyFileSync(from, join(source, name));
+  }
+  process.chdir(cwd);
+  const env = { ...process.env, VIBE_HOME: source, MISTRAL_VIBE_CACHE_DIR: join(root, "cache") };
+  const timed = (vibe, messages, key) => timedTurn(vibe, model, thinking, messages, key);
+  const results = {};
+  let transcript = [];
+  let point;
+  const turns = [];
+  const debug = (event, data) => { if (event === "turn") turns.push(data?.path); };
   // 1. Cold: no prewarm, no spare.
   {
     const vibe = core.createVibeCore(host, { env, spare: false, persistHints: false, debug });
     try {
-      const t = await timedTurn(vibe, [user("Reply with exactly one word: ready")], "cold");
+      const t = await timed(vibe, [user("Reply with exactly one word: ready")], "cold");
       results.cold = { firstTokenMs: t.first, totalMs: t.total, usage: tokens(t.message.usage) };
     } finally { await vibe.close(); }
   }
@@ -100,9 +128,9 @@ try {
       await vibe.prewarm({ model, reasoning: thinking, key: "warm" });
       results.prewarmMs = Math.round(performance.now() - warmStart);
       const first = [user("Reply with exactly one word: ready")];
-      const t1 = await timedTurn(vibe, first, "warm");
+      const t1 = await timed(vibe, first, "warm");
       results.warm = { firstTokenMs: t1.first, totalMs: t1.total, usage: tokens(t1.message.usage) };
-      const t2 = await timedTurn(vibe, [...first, t1.message, user("Reply with exactly one word: again")], "warm");
+      const t2 = await timed(vibe, [...first, t1.message, user("Reply with exactly one word: again")], "warm");
       results.secondTurn = { firstTokenMs: t2.first, totalMs: t2.total, usage: tokens(t2.message.usage) };
       results.stats = vibe.pool.stats;
       transcript = [...first, t1.message, user("Reply with exactly one word: again"), t2.message];
@@ -114,7 +142,7 @@ try {
     const vibe = core.createVibeCore(host, { env, spare: false, persistHints: false, debug });
     try {
       if (point) vibe.pool.seed("warm", point);
-      const t3 = await timedTurn(vibe, [...transcript, user("Reply with exactly one word: resumed")], "warm");
+      const t3 = await timed(vibe, [...transcript, user("Reply with exactly one word: resumed")], "warm");
       results.resumedTurn = { firstTokenMs: t3.first, totalMs: t3.total, usage: tokens(t3.message.usage), replays: vibe.pool.stats.replays };
     } finally { await vibe.close(); }
   }
@@ -131,7 +159,7 @@ try {
       let calls = [];
       let reply = "";
       for (let step = 0; step < 3; step++) {
-        const t = await timedTurn(vibe, messages, "tools");
+        const t = await timed(vibe, messages, "tools");
         messages.push(t.message);
         const asked = t.message.content.filter((b) => b.type === "toolCall");
         calls = calls.concat(asked.map((c) => c.name));
@@ -143,16 +171,24 @@ try {
           messages.push({ role: "toolResult", toolCallId: c.id, toolName: c.name, content: [{ type: "text", text }], isError: false, timestamp: Date.now() });
         }
       }
-      const builtins = countBuiltins(join(root, "cache", "sessions"));
-      results.hostTools = { bridgedCalls: calls, runtimeBuiltinCalls: builtins, answered: /PELICAN/.test(reply) };
-      if (!calls.includes("read")) throw new Error(`the read did not reach the host as a tool call: ${JSON.stringify(calls)}`);
-      if (builtins > 0) throw new Error(`Vibe ran or tried ${builtins} of its own tools (runtime_builtin)`);
+      // Closed first, so no Vibe process is still writing its journal.
+      await vibe.close();
+      const journal = countBuiltins(join(root, "cache", "sessions"));
+      results.hostTools = { bridgedCalls: calls, journals: journal.journals, runtimeBuiltinCalls: journal.count, answered: /PELICAN/.test(reply) };
+      checkHostTools(results.hostTools);
     } finally { await vibe.close(); }
   }
   results.paths = turns;
   results.model = modelId;
   results.thinking = core.resolveThinking(model, thinking);
   console.log(JSON.stringify(results, null, 2));
-} finally {
-  core.removeTree(root);
+  return 0;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // An exit code, not process.exit: the cleanup in main's finally has already run.
+  main().then((code) => { process.exitCode = code; }, (error) => {
+    console.error(String(error?.stack ?? error));
+    process.exitCode = 1;
+  });
 }

@@ -224,3 +224,34 @@ for (const hasUI of [false, true]) {
     assert.equal(box.events("initialize").length, hasUI ? 2 : 1);
   });
 }
+
+test("a replaced session's context that throws on hasUI never breaks a turn or skips shutdown cleanup", async (t) => {
+  const box = setup(t);
+  const extension = (await jiti.import(join(extDir, "index.ts"))).default;
+  const handlers = new Map();
+  let provider;
+  extension({
+    registerProvider: (p) => { provider = p; },
+    on: (name, handler) => handlers.set(name, handler),
+    getActiveTools: () => [],
+    getAllTools: () => [],
+    getThinkingLevel: () => "low",
+  });
+  const mdl = provider.getModels()[0];
+  let stale = false;
+  const ctx = {
+    get hasUI() { if (stale) throw new Error("stale context"); return true; },
+    model: mdl, ui: { setStatus() {}, notify() {} }, sessionManager: { getSessionId: () => "pi-session" },
+  };
+  handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+  stale = true;
+  const events = await collect(provider.streamSimple(mdl, { messages: [user("hi SEARCH")] }, { sessionId: "pi-session" }));
+  assert.equal(events.at(-1)?.type, "done", JSON.stringify(events.at(-1)));
+  const pids = [...new Set(box.events("initialize").map((e) => e.pid))];
+  assert.ok(pids.length > 0);
+  await handlers.get("session_shutdown")({ type: "session_shutdown" }, ctx);
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const end = Date.now() + 5000;
+  while (pids.some(alive) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(pids.filter(alive), [], "every vibe-acp child stopped");
+});

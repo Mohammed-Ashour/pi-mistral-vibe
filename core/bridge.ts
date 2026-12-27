@@ -141,6 +141,21 @@ export function bridgeToolOf(info: ToolCallInfo | undefined): string | undefined
   return bridgeToolFromTitle(info.title);
 }
 
+/**
+ * Fold a later report about a tool call (a `tool_call_update` or the permission request) into what is
+ * known. A bare structured name that repeats the bridge tool the call was already identified as (by
+ * its `mcp_pi.` name) keeps that identity, but only for a tool the bridge offers: a bare name alone
+ * cannot tell a bridged `bash` from Vibe's own. Any other name replaces the old one.
+ */
+export function mergeCallInfo(seen: ToolCallInfo | undefined, next: ToolCallInfo, offers: (name: string) => boolean): ToolCallInfo {
+  const prior = seen?.toolName ? bridgeToolOf(seen) : undefined;
+  if (prior && next.toolName === prior && offers(prior)) {
+    const { toolName: _bare, ...rest } = next;
+    return { ...seen, ...rest };
+  }
+  return { ...seen, ...next };
+}
+
 function truncate(text: string): string {
   if (text.length <= MAX_RESULT_CHARS) return text;
   const head = Math.floor(MAX_RESULT_CHARS * 0.7);
@@ -225,16 +240,17 @@ export class Bridge {
     return true;
   }
 
+  /** Fail every open call, escalated ones too: a waiting poll gets the failure, and nothing is kept for a later poll. */
   failAll(message: string): void {
     for (const callId of [...this.parks.keys()]) this.complete(callId, text(message, true));
+    for (const record of this.escalations.values()) record.wake?.();
+    this.escalations.clear();
   }
 
   async close(): Promise<void> {
     this.closing = true;
     this.onPark = undefined;
     this.failAll("The host tool bridge closed.");
-    for (const record of this.escalations.values()) record.wake?.();
-    this.escalations.clear();
     await new Promise<void>((resolve) => {
       this.server.close(() => resolve());
       this.server.closeAllConnections?.();
