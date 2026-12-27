@@ -34,6 +34,26 @@ test("a reserved name that is already taken gets the next free suffix", () => {
   assert.deepEqual(byHost, { wait: "pi_wait_3", pi_wait: "pi_wait", pi_wait_2: "pi_wait_2" });
 });
 
+test("direct names stay with their hosts when projected collision suffixes move", () => {
+  const reserved = new Map();
+  const map = (...names) => Object.fromEntries(aliases(core.projectTools(names.map(name => tool(name))), reserved)
+    .map(t => [t.hostName, t.name]));
+  assert.deepEqual(map("test-name", "test.name"), { "test-name": "test_name", "test.name": "test_name_2" });
+  const refreshed = map("test.name", "test_name");
+  assert.equal(refreshed["test.name"], "test_name_2");
+  assert.ok(!["test_name", "test_name_2"].includes(refreshed.test_name));
+  assert.deepEqual(map("test.name", "test-name"), { "test.name": "test_name_2", "test-name": "test_name" });
+});
+
+test("direct names leave room for suffixes within Vibe's 64-character limit", () => {
+  const name = "x".repeat(60) + "_10";
+  const reserved = new Map([[name, "previous"]]);
+  const [mapped] = aliases([{ name, hostName: "next", description: "Fixture", inputSchema: { type: "object" } }], reserved);
+  assert.equal(mapped.name.length, 64);
+  assert.equal(reserved.get(name), "previous");
+  assert.equal(reserved.get(mapped.name), "next");
+});
+
 test("Vibe's direct-mode refusal is recognised and no other error is", () => {
   assert.match('direct tool name "wait" conflicts with a built-in tool', DIRECT_CONFLICT);
   assert.match("ambiguous duplicate direct tool name", DIRECT_CONFLICT);

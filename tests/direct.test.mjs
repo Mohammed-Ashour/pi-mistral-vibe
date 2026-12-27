@@ -15,7 +15,10 @@ test("direct edit aliases preserve the original host and avoid collisions", () =
   assert.equal(direct[0].hostName, "edit");
   assert.match(core.bridgeNote(direct, true), /pi_edit_2/);
   assert.match(core.bridgeNote(tools), /tools.mcp_pi.edit/);
-  assert.doesNotMatch(toolNote(direct, [], true), /run_typescript/);
+  const note = toolNote(direct, [], true);
+  assert.match(note, /- pi_edit_2: the edit tool/);
+  assert.doesNotMatch(note, /run_typescript/);
+  assert.match(toolNote(direct, []), /- edit: the edit tool/);
 });
 
 test("incompatible agent warns once and keeps the programmatic route and native gate", async t => {
@@ -61,6 +64,63 @@ test("direct mode starts through the launcher when the install is a Python conso
   assert.deepEqual(warnings, []);
   assert.match(box.events("prompt")[0].text, /pi_edit/, "Pi's edit is offered as pi_edit");
   assert.doesNotMatch(box.events("prompt")[0].text, /run_typescript/);
+});
+
+test("direct registry refresh keeps listed names and announces the new meta-call alias", { skip }, async (t) => {
+  const box = sandbox(t, { MISTRAL_VIBE_DIRECT: "1" });
+  const vibe = makeCore(t, box, { spare: false, ...fakeInstall() });
+  const m = model();
+  const transcript = [system("test", [tool("edit"), tool("pi_edit")])];
+  const turn = async (input) => {
+    transcript.push(user(input));
+    const { message } = await call(vibe, m, transcript);
+    transcript.push(message);
+    return message;
+  };
+
+  await turn("hello");
+  assert.deepEqual(box.events("listed")[0].tools.slice(0, 2), ["pi_edit_2", "pi_edit"]);
+  transcript.push({ ...system("", [tool("pi-edit")]), toolsRemoved: [{ name: "pi_edit" }] });
+  const [survivor] = toolCalls(await turn("USE_TOOL:pi_edit_2"));
+  assert.equal(survivor.name, "edit", "the previously listed alias still reaches edit");
+  const note = box.events("prompt").at(-1).text;
+  assert.match(note, /<tools_changed>[\s\S]*- pi_edit_3: the pi-edit tool[\s\S]*no longer available[^\n]*pi_edit\n/);
+  transcript.push(result(survivor, "done"), system("", [tool("wait")]));
+  const { message } = await call(vibe, m, transcript);
+  transcript.push(message);
+  assert.match(box.events("toolResult").at(-1).text, /<tools_changed>[\s\S]*- pi_wait: the wait tool/);
+  assert.equal(box.events("prompt").length, 2, "the note rides on the result without sending another prompt");
+
+  for (const [command, error] of [
+    ["USE_TOOL:pi_edit", /no longer available/],
+    ["CALL_TOOL:pi_edit", /Unknown or removed tool/],
+    ["CALL_TOOL:tools.mcp_pi.pi_edit", /Unknown or removed tool/],
+  ]) {
+    const refused = await turn(command);
+    assert.deepEqual(toolCalls(refused), [], command);
+    assert.match(textOf(refused), error, command);
+  }
+  const [replacement] = toolCalls(await turn("CALL_TOOL:pi_edit_3"));
+  assert.equal(replacement.name, "pi-edit");
+  assert.deepEqual(replacement.arguments, { n: 5 });
+  assert.equal(box.events("sessionNew").length, 1);
+  assert.equal(box.events("listed").length, 1);
+});
+
+test("direct resume after an idle reap inherits retired names", { skip }, async (t) => {
+  const box = sandbox(t, { MISTRAL_VIBE_DIRECT: "1" });
+  const vibe = makeCore(t, box, { spare: false, ...fakeInstall() });
+  const m = model();
+  const first = [system("test", [tool("edit")]), user("hello")];
+  const { message } = await call(vibe, m, first);
+  const retired = [...first, message, { ...system(""), toolsRemoved: [{ name: "edit" }] }, user("retire edit")];
+  const after = await call(vibe, m, retired);
+  await vibe.pool.reap(vibe.pool.workers.get("s1"));
+  const resumed = await call(vibe, m, [...retired, after.message, system("", [tool("pi_edit")]), user("USE_TOOL:pi_edit")]);
+  assert.deepEqual(toolCalls(resumed.message), []);
+  assert.match(textOf(resumed.message), /no longer available/);
+  assert.equal(box.events("sessionResume").length, 1);
+  assert.deepEqual(box.events("listed").at(-1).tools.slice(0, 1), ["pi_edit_2"]);
 });
 
 test("a direct launcher that fails to start falls back to the normal mode once", { skip }, async (t) => {

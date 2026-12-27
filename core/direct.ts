@@ -31,15 +31,22 @@ const RESERVED_DIRECT_NAMES = new Set([
 /** Vibe's refusals of a direct-mode tool set (a name clash, or a duplicate after aliasing). */
 export const DIRECT_CONFLICT = /conflicts with a built-in tool|ambiguous duplicate direct tool name/;
 
-export function aliases(tools: readonly BridgeTool[]): readonly BridgeTool[] {
-  const names = new Set(tools.map(t => t.name));
+/** Assign an MCP name once per host tool. Keep retired names reserved until the session ends. */
+export function aliases(tools: readonly BridgeTool[], reserved = new Map<string, string>()): BridgeTool[] {
+  const byHost = new Map([...reserved].map(([name, hostName]) => [hostName, name]));
+  const projected = new Set(tools.map(t => t.name));
   return tools.map(t => {
-    if (!RESERVED_DIRECT_NAMES.has(t.name)) return t;
-    const base = "pi_" + t.name;
-    let name = base;
-    for (let i = 2; names.has(name); i++) name = base + "_" + i;
-    names.add(name);
-    return { ...t, name };
+    let name = byHost.get(t.hostName);
+    if (name === undefined) {
+      const base = RESERVED_DIRECT_NAMES.has(t.name) ? "pi_" + t.name : t.name;
+      name = base.slice(0, 64);
+      for (let i = 2; reserved.has(name) || (name !== t.name && projected.has(name)); i++) {
+        const suffix = `_${i}`;
+        name = base.slice(0, 64 - suffix.length) + suffix;
+      }
+      reserved.set(name, t.hostName);
+    }
+    return name === t.name ? t : { ...t, name };
   });
 }
 

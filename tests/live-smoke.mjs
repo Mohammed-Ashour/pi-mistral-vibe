@@ -8,12 +8,13 @@
 // host-tools check: Vibe is asked to read a file, the read must reach the host as a bridged tool call,
 // and Vibe's session journals must hold no `runtime_builtin` call (its own tools never ran).
 // It never writes to ~/.vibe: top-level files are copied into a private temp source home (the core
-// then stages its own home from that copy), the cwd is a temp folder, and both are removed on every
-// exit path (the model is checked before anything is copied). Nothing secret is printed. Not part of
+// then stages its own home from that copy). The copy and temp cwd are removed when the script
+// completes or reports an error. The model is checked before anything is copied. Not part of
 // test.sh; tests/live-smoke.test.mjs covers its cleanup and evidence checks without a model.
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { core, host } from "./helpers.mjs";
 
@@ -28,40 +29,86 @@ async function timedTurn(vibe, model, thinking, messages, key) {
     if (first === undefined && (event.type === "text_delta" || event.type === "thinking_delta")) first = performance.now() - started;
     last = event;
   }
-  if (last?.type !== "done") throw new Error(`turn failed: ${last?.error?.errorMessage ?? last?.type}`);
+  if (last?.type !== "done") throw new Error(`Vibe did not complete the ${key} smoke turn`);
   return { first: Math.round(first ?? NaN), total: Math.round(performance.now() - started), message: last.message };
 }
 
-/**
- * `runtime_builtin_tool_call` records in Vibe's session journals under `dir`, and how many journals
- * were read. Only a missing `dir` counts as "no sessions"; any other read failure throws.
- */
+/** Count builtin intents only when the smoke session's full journal is still present. */
 export function countBuiltins(dir) {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); }
+  catch (error) {
+    if (error?.code === "ENOENT") return { count: 0, journals: 0 };
+    throw error;
+  }
+  const files = entries.filter((entry) => entry.isFile() && /^\d{16}\.jsonl$/.test(entry.name)).map((entry) => entry.name).sort();
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let count = 0;
   let journals = 0;
-  const walk = (path) => {
-    for (const name of readdirSync(path)) {
-      const child = join(path, name);
-      const info = statSync(child);
-      if (info.isDirectory()) walk(child);
-      else if (name.endsWith(".jsonl") && relative(dir, child).includes("journal")) {
-        count += readFileSync(child, "utf8").split('"type":"runtime_builtin_tool_call"').length - 1;
-        journals++;
+  let sequence = 1;
+  for (const name of files) {
+    if (Number(name.slice(0, -6)) !== sequence) throw new Error("incomplete Vibe journal: missing records");
+    const bytes = readFileSync(join(dir, name));
+    if (bytes.length === 0) continue;
+    if (bytes.at(-1) !== 10) throw new Error("incomplete Vibe journal: unterminated record");
+    let text;
+    try { text = utf8.decode(bytes); }
+    catch { throw new Error(`invalid UTF-8 in Vibe journal ${name}`); }
+    let sawModelCall = false;
+    for (const [index, line] of text.slice(0, -1).split("\n").entries()) {
+      const invalid = () => new Error(`invalid Vibe journal record in ${name}:${index + 1}`);
+      let record;
+      try { record = JSON.parse(line); } catch { throw invalid(); }
+      if (record?.sequence !== sequence++ || typeof record.type !== "string" || !record.type.trim()) throw invalid();
+      if (record.type === "action_intent") {
+        const type = record.payload?.request?.type;
+        if (typeof type !== "string" || !type.trim()) throw invalid();
+        if (type === "runtime_builtin_tool_call") count++;
+        if (type === "llm_call") sawModelCall = true;
       }
     }
-  };
-  try {
-    walk(dir);
-  } catch (error) {
-    if (!(error?.code === "ENOENT" && error.path === dir)) throw error;
+    if (sawModelCall) journals++;
   }
   return { count, journals };
 }
 
-/** The host-tools check: the read reached the host, a journal shows no Vibe tool ran, and the answer is right. */
+/** Never use a model-supplied path for filesystem access. */
+export function runFixtureTool(call, fixture) {
+  if (call.name !== "read") return { text: "Unknown tool", isError: true };
+  if (call.arguments?.path !== fixture) return { text: "The read tool only accepts the smoke fixture path", isError: true };
+  try {
+    return { text: readFileSync(fixture, "utf8"), isError: false };
+  } catch {
+    return { text: "Could not read the smoke fixture", isError: true };
+  }
+}
+
+export async function runHostTools(timed, messages, fixture, word) {
+  const bridgedCalls = [];
+  let pendingReads = 0;
+  for (let step = 0; step < 3; step++) {
+    const { message } = await timed(messages);
+    for (let i = 0; i < pendingReads; i++) bridgedCalls.push("read");
+    pendingReads = 0;
+    messages.push(message);
+    const asked = message.content.filter((block) => block.type === "toolCall");
+    if (asked.length === 0) {
+      const reply = message.content.filter((block) => block.type === "text").map((block) => block.text).join("");
+      return { bridgedCalls, answered: bridgedCalls.length > 0 && message.stopReason === "stop" && reply.trim() === word };
+    }
+    if (step === 2) break; // There is no next turn to receive these results.
+    for (const call of asked) {
+      const { text, isError } = runFixtureTool(call, fixture);
+      if (!isError) pendingReads++;
+      messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text }], isError, timestamp: Date.now() });
+    }
+  }
+  return { bridgedCalls, answered: false };
+}
+
 export function checkHostTools({ bridgedCalls, journals, runtimeBuiltinCalls, answered }) {
-  if (!bridgedCalls.includes("read")) throw new Error(`the read did not reach the host as a tool call: ${JSON.stringify(bridgedCalls)}`);
-  if (journals === 0) throw new Error("no Vibe session journal was found, so nothing shows that Vibe's own tools never ran");
+  if (!bridgedCalls.includes("read")) throw new Error("no successful fixture read reached the host as a tool call");
+  if (journals === 0) throw new Error("no Vibe session journal with a model call was found, so nothing shows that Vibe's own tools never ran");
   if (runtimeBuiltinCalls !== 0) throw new Error(`Vibe ran or tried ${runtimeBuiltinCalls} of its own tools (runtime_builtin)`);
   if (!answered) throw new Error("Vibe's final reply did not give the secret word from the file");
 }
@@ -90,8 +137,11 @@ export async function main(argv = process.argv) {
   try {
     return await run({ root, real, model, modelId, thinking });
   } finally {
-    process.chdir(started);
-    core.removeTree(root);
+    try { process.chdir(started); }
+    finally {
+      core.removeTree(root);
+      if (existsSync(root)) throw new Error("Could not remove the private Vibe smoke directory");
+    }
   }
 }
 
@@ -112,9 +162,14 @@ async function run({ root, real, model, modelId, thinking }) {
   let point;
   const turns = [];
   const debug = (event, data) => { if (event === "turn") turns.push(data?.path); };
+  const create = (options = {}) => core.createVibeCore(host, {
+    env, persistHints: false, debug,
+    onWarning: () => console.warn("Vibe reported a configuration warning during smoke"),
+    ...options,
+  });
   // 1. Cold: no prewarm, no spare.
   {
-    const vibe = core.createVibeCore(host, { env, spare: false, persistHints: false, debug });
+    const vibe = create({ spare: false });
     try {
       const t = await timed(vibe, [user("Reply with exactly one word: ready")], "cold");
       results.cold = { firstTokenMs: t.first, totalMs: t.total, usage: tokens(t.message.usage) };
@@ -122,7 +177,7 @@ async function run({ root, real, model, modelId, thinking }) {
   }
   // 2. Prewarmed first turn, then 3. a warm second turn on the same session.
   {
-    const vibe = core.createVibeCore(host, { env, persistHints: false, debug });
+    const vibe = create();
     try {
       const warmStart = performance.now();
       await vibe.prewarm({ model, reasoning: thinking, key: "warm" });
@@ -139,7 +194,7 @@ async function run({ root, real, model, modelId, thinking }) {
   }
   // 4. A new core (a host restart) resumes that Vibe session from the persisted point: no replay.
   {
-    const vibe = core.createVibeCore(host, { env, spare: false, persistHints: false, debug });
+    const vibe = create({ spare: false });
     try {
       if (point) vibe.pool.seed("warm", point);
       const t3 = await timed(vibe, [...transcript, user("Reply with exactly one word: resumed")], "warm");
@@ -148,35 +203,28 @@ async function run({ root, real, model, modelId, thinking }) {
   }
   // 5. Host tools only: a file read arrives as a bridged tool call, and Vibe's own tools never ran.
   {
-    writeFileSync(join(cwd, "note.txt"), "The secret word is PELICAN.\n");
-    const vibe = core.createVibeCore(host, { env, spare: false, persistHints: false, debug });
-    const readTool = { name: "read", description: "Read a text file. Args: path.", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } };
+    const fixture = join(cwd, "note.txt");
+    const word = randomBytes(4).toString("hex");
+    writeFileSync(fixture, `The secret word is ${word}.\n`);
+    const sessionsDir = join(root, "host-tools-sessions");
+    const vibe = create({ spare: false, sessionsDir });
+    const readTool = { name: "read", description: "Read the smoke fixture. Args: path.", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } };
     const messages = [
       { role: "system", content: "Use the host tools.", timestamp: Date.now(), toolsAdded: [readTool] },
-      user(`Read the file ${join(cwd, "note.txt")} with the read tool and reply with the secret word only.`),
+      user(`Read the file ${fixture} with the read tool and reply with the secret word only.`),
     ];
+    let outcome;
+    let sessionId;
     try {
-      let calls = [];
-      let reply = "";
-      for (let step = 0; step < 3; step++) {
-        const t = await timed(vibe, messages, "tools");
-        messages.push(t.message);
-        const asked = t.message.content.filter((b) => b.type === "toolCall");
-        calls = calls.concat(asked.map((c) => c.name));
-        reply = t.message.content.filter((b) => b.type === "text").map((b) => b.text).join("");
-        if (asked.length === 0) break;
-        for (const c of asked) {
-          let text = `Unknown tool ${c.name}`;
-          if (c.name === "read") { try { text = readFileSync(String(c.arguments.path), "utf8"); } catch (error) { text = String(error); } }
-          messages.push({ role: "toolResult", toolCallId: c.id, toolName: c.name, content: [{ type: "text", text }], isError: false, timestamp: Date.now() });
-        }
-      }
-      // Closed first, so no Vibe process is still writing its journal.
-      await vibe.close();
-      const journal = countBuiltins(join(root, "cache", "sessions"));
-      results.hostTools = { bridgedCalls: calls, journals: journal.journals, runtimeBuiltinCalls: journal.count, answered: /PELICAN/.test(reply) };
-      checkHostTools(results.hostTools);
+      outcome = await runHostTools((input) => timed(vibe, input, "tools"), messages, fixture, word);
+      sessionId = vibe.pool.resumePoint("tools")?.sessionId;
     } finally { await vibe.close(); }
+    if (!sessionId || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sessionId) || vibe.pool.stats.sessionsNew !== 1 || vibe.pool.stats.sessionsLoaded !== 0 || vibe.pool.stats.replays !== 0) {
+      throw new Error("The host-tools check did not run in one verifiable Vibe session");
+    }
+    const journal = countBuiltins(join(sessionsDir, "unified", sessionId, "journal"));
+    results.hostTools = { ...outcome, journals: journal.journals, runtimeBuiltinCalls: journal.count };
+    checkHostTools(results.hostTools);
   }
   results.paths = turns;
   results.model = modelId;
@@ -188,7 +236,7 @@ async function run({ root, real, model, modelId, thinking }) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   // An exit code, not process.exit: the cleanup in main's finally has already run.
   main().then((code) => { process.exitCode = code; }, (error) => {
-    console.error(String(error?.stack ?? error));
+    console.error(error instanceof Error ? error.message : "Live smoke failed");
     process.exitCode = 1;
   });
 }

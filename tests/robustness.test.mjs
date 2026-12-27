@@ -176,15 +176,103 @@ test("I2: abort then release (Pi's dispose order) both settle with no process le
   await until(() => vibe.pool.processCount === 0);
 });
 
-test("release before the turn starts, and twice, never hangs", { timeout: 15000 }, async (t) => {
+test("release before the turn starts, and twice, never sends a prompt", { timeout: 15000 }, async (t) => {
   const box = sandbox(t);
   const vibe = makeCore(t, box, { spare: false });
-  const turn = call(vibe, model(), [sys, user("hi")]);
+  const turn = collect(vibe.streamSimple(model(), { messages: [sys, user("hi")] }, { sessionId: "s1" }));
   const r1 = vibe.pool.release("s1");
   const r2 = vibe.pool.release("s1");
-  await turn;
+  assert.equal((await turn).at(-1)?.reason, "aborted");
   await Promise.all([r1, r2]);
-  await until(() => vibe.pool.processCount === 0);
+  assert.equal(vibe.pool.processCount, 0);
+  assert.equal(box.events("prompt").length, 0);
+});
+
+test("release during ACP startup aborts the turn before sending a prompt", { timeout: 15000 }, async (t) => {
+  const box = sandbox(t, { FAKE_INIT_DELAY_MS: "400" });
+  const vibe = makeCore(t, box, { spare: false });
+  const turn = collect(vibe.streamSimple(model(), { messages: [sys, user("hi")] }, { sessionId: "s1" }));
+  await until(() => vibe.pool.processCount === 1);
+  const released = vibe.pool.release("s1");
+
+  assert.equal((await turn).at(-1)?.reason, "aborted");
+  await released;
+  assert.equal(vibe.pool.processCount, 0, "release stopped the startup process without a pool shutdown");
+  assert.equal(box.events("prompt").length, 0);
+});
+
+test("release reaps a startup still in flight after Esc", { timeout: 15000 }, async (t) => {
+  const box = sandbox(t, { FAKE_INIT_DELAY_MS: "400" });
+  const vibe = makeCore(t, box, { spare: false });
+  const controller = new AbortController();
+  const turn = collect(vibe.streamSimple(model(), { messages: [sys, user("hi")] }, { sessionId: "s1", signal: controller.signal }));
+  await until(() => vibe.pool.processCount === 1);
+  controller.abort();
+  assert.equal((await turn).at(-1)?.reason, "aborted");
+
+  await vibe.pool.release("s1");
+
+  assert.equal(vibe.pool.processCount, 0);
+  assert.equal(box.events("prompt").length, 0);
+});
+
+test("a tool result reaches the original ACP prompt with cache retention disabled", { timeout: 15000 }, async (t) => {
+  const box = sandbox(t);
+  const vibe = makeCore(t, box, { spare: false });
+  const messages = [sys, user("USE_TOOL:codemode")];
+  const options = { cacheRetention: "none" };
+  const first = await call(vibe, model(), messages, options);
+  const [parked] = toolCalls(first.message);
+  assert.ok(parked);
+
+  const second = await call(vibe, model(), [...messages, first.message, result(parked, "fixture result")], options);
+
+  assert.equal(second.message.stopReason, "stop");
+  assert.equal(box.events("prompt").length, 1);
+  assert.match(box.events("toolResult")[0].text, /fixture result/);
+  assert.equal(vibe.pool.stats.replays, 0);
+});
+
+test("a parked prompt cannot be continued under a different model", async (t) => {
+  const box = sandbox(t);
+  const vibe = makeCore(t, box, { spare: false });
+  const original = [sys, user("USE_TOOL:codemode")];
+  const first = await call(vibe, model(), original);
+  const [parked] = toolCalls(first.message);
+  assert.ok(parked);
+  const messages = [...original, first.message, result(parked, "fixture result")];
+  const otherModel = model("fake-two");
+  await vibe.prewarm({ model: otherModel, key: "s1" });
+
+  const rejected = await collect(vibe.streamSimple(otherModel, { messages }, { sessionId: "s1" }));
+  assert.match(rejected.at(-1)?.error?.errorMessage, /pending Vibe tool result belongs to fake-one/);
+  assert.equal(box.events("toolResult").length, 0);
+  await call(vibe, model(), messages);
+  assert.equal(box.events("prompt").length, 1);
+  assert.equal(box.events("toolResult").length, 1);
+});
+
+test("a model missing from ACP's choices fails before sending a prompt", async (t) => {
+  const box = sandbox(t);
+  const vibe = makeCore(t, box, { spare: false });
+
+  const events = await collect(vibe.streamSimple(model("removed-model"), { messages: [sys, user("hi")] }));
+
+  assert.equal(events.at(-1)?.reason, "error");
+  assert.match(events.at(-1)?.error?.errorMessage, /did not select removed-model.*Refresh the model catalog/);
+  assert.equal(box.events("prompt").length, 0);
+});
+
+test("a successful config RPC must still confirm the requested model", async (t) => {
+  const box = sandbox(t, { FAKE_UNCONFIRMED_MODEL: "1" });
+  const vibe = makeCore(t, box, { spare: false });
+
+  const events = await collect(vibe.streamSimple(model("fake-two"), { messages: [sys, user("hi")] }));
+
+  assert.equal(events.at(-1)?.reason, "error");
+  assert.match(events.at(-1)?.error?.errorMessage, /did not select fake-two/);
+  assert.ok(box.events("config").some((e) => e.value === "fake-two"));
+  assert.equal(box.events("prompt").length, 0);
 });
 
 // ── 7. spare priming failure ────────────────────────────────────────────────

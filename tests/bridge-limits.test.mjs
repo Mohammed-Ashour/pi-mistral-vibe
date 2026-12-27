@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
-import { call, extDir, jiti, makeCore, model, sandbox, system, tool, user } from "./helpers.mjs";
+import { call, core, extDir, jiti, makeCore, model, sandbox, system, tool, user } from "./helpers.mjs";
 
 const { Bridge } = await jiti.import(join(extDir, "core/bridge.ts"));
 
@@ -25,6 +25,44 @@ test("128 host tools: no notice", async (t) => {
   const tools = Array.from({ length: 128 }, (_, i) => tool(`tool_${i}`));
   await call(vibe, model(), [system("test", tools), user("hi")]);
   assert.deepEqual(notices, []);
+});
+
+test("reusing a bridge isolates the new registry and a failed reopen can restore the spare", async (t) => {
+  const bridge = await Bridge.start();
+  t.after(() => bridge.close());
+  bridge.direct = true;
+  const list = ({ url, headers }) => fetch(url, {
+    method: "POST",
+    headers: Object.fromEntries(headers.map(({ name, value }) => [name, value])),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+
+  bridge.beginSession(core.projectTools([tool("edit")]));
+  const spare = bridge.descriptor;
+  assert.equal((await list(spare)).status, 200);
+  bridge.setTools([]);
+  const restore = bridge.beginSession(core.projectTools([tool("pi_edit")]));
+  const candidate = bridge.descriptor;
+  assert.equal(bridge.tools[0].name, "pi_edit", "a fresh session can reuse the retired name");
+  assert.equal((await list(spare)).status, 401, "the old client cannot use the new registry");
+  assert.equal((await list(candidate)).status, 200);
+
+  restore();
+  assert.equal((await list(candidate)).status, 401);
+  assert.deepEqual(bridge.listedTools?.map(t => t.hostName), ["edit"]);
+  assert.equal(bridge.directNames.get("pi_edit"), "edit");
+  assert.deepEqual(bridge.tools, []);
+});
+
+test("legacy-qualified retired aliases stay retired", async (t) => {
+  const bridge = await Bridge.start();
+  t.after(() => bridge.close());
+  bridge.direct = true;
+  bridge.beginSession(core.projectTools([tool("pi_fixture"), tool("fixture")]));
+  bridge.setTools(core.projectTools([tool("fixture")]));
+
+  assert.equal(bridge.metaTool("tools.pi_fixture"), undefined);
+  assert.equal(bridge.metaTool("fixture")?.hostName, "fixture");
 });
 
 test("cancelling an escalated call without a poll leaves no bridge record, and a late result cannot bring it back", async (t) => {
