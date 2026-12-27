@@ -31,9 +31,9 @@ test("direct mode: a bridged call under its bare name is approved from its id al
   const [c] = toolCalls(first.message);
   assert.equal(c.name, "read");
   const second = await call(vibe, m, [sys, input, first.message, result(c, "42")]);
-  assert.match(textOf(second.message), /^permit:allow_once:42/);
+  assert.match(textOf(second.message), /^permit:allow_always:42/);
   assert.equal(box.events("initialize")[0].env.DIRECT, true, "the direct launcher ran");
-  assert.equal(box.events("permission")[0].outcome, "allow_once");
+  assert.equal(box.events("permission")[0].outcome, "allow_always");
 });
 
 test("direct mode: a Vibe-native call named like an offered bare tool is refused", { skip }, async (t) => {

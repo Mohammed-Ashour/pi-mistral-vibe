@@ -116,6 +116,7 @@ All optional, read from the environment.
 | `VIBE_HOME` | `~/.vibe` | Vibe home to read config and sign-in from (never written, except refreshed OAuth tokens) |
 | `MISTRAL_VIBE_IDLE_MS` | 900000 (15 min), minimum 60000 | Stop a conversation's idle process after this long |
 | `MISTRAL_VIBE_SPARE` | on, off in print and JSON runs | `0` turns off the spare process, `1` keeps it in print and JSON runs |
+| `MISTRAL_VIBE_EXIT_WAIT` | off | `1` waits for each `vibe-acp` to exit when Pi closes the plugin (about 0.65 s). By default Pi does not wait, and the temporary Vibe home is deleted as soon as Vibe has exited |
 | `MISTRAL_VIBE_NO_PREWARM` | off | `1` turns off prewarming |
 | `MISTRAL_VIBE_MODE` | `ask` | Vibe approval mode set on new sessions. `auto-approve` is not available (the plugin turns it off) |
 | `MISTRAL_VIBE_STEER` | `inline` | `followup` always sends steering as a separate prompt; `off` reproduces the old lost-message bug (diagnostics only). Any other value warns and uses `inline` |

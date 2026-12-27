@@ -9,7 +9,7 @@
  * Benjumea; see ../NOTICE), so a token rotation does not log the user out.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
@@ -77,7 +77,7 @@ export interface StagedHome {
   readonly agentDir: string;
   /** Where Vibe keeps session logs. Outside the temp home, so `session/resume` works across host restarts. */
   readonly sessionsDir?: string;
-  dispose(): void;
+  dispose(keepTree?: boolean): void;
 }
 
 export interface StageOptions {
@@ -168,6 +168,28 @@ export function sweepStaleTemp(dir: string = tmpdir(), now = Date.now()): number
   return removed;
 }
 
+/**
+ * Remove this process's temp folders once the given children have exited, without waiting for them:
+ * a detached shell polls the pids and then deletes the folders, so copied credentials never outlive
+ * Vibe even when the host exits first. Only folders made by makeTempDir are accepted.
+ */
+export function removeTreesAfterExit(paths: readonly string[], pids: readonly number[]): void {
+  const prefix = join(tmpdir(), TEMP_PREFIX);
+  const own = paths.filter((p) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/"));
+  const live = pids.filter((pid) => Number.isInteger(pid) && pid > 0 && alive(pid));
+  if (own.length === 0) return;
+  if (live.length === 0) { for (const p of own) removeTree(p); return; }
+  const script = 'n=0; while [ $n -lt 300 ]; do a=0; for p in $PIDS; do kill -0 "$p" 2>/dev/null && a=1; done; [ $a = 0 ] && break; sleep 0.1; n=$((n+1)); done; chmod -R u+w -- "$@" 2>/dev/null; rm -rf -- "$@"';
+  try {
+    const reaper = spawn("/bin/sh", ["-c", script, "mistral-vibe-reaper", ...own], {
+      detached: true, stdio: "ignore", env: { PATH: "/usr/bin:/bin", PIDS: live.join(" ") },
+    });
+    reaper.unref();
+  } catch {
+    for (const p of own) removeTree(p);
+  }
+}
+
 /** A private temp folder named `mistral-vibe-<kind>-<pid>-XXXXXX`, mode 0700. */
 export function makeTempDir(kind: "home" | "cwd"): string {
   const path = mkdtempSync(join(tmpdir(), `${TEMP_PREFIX}${kind}-${process.pid}-`));
@@ -229,11 +251,11 @@ export function stageHome(options: StageOptions = {}): StagedHome {
       path,
       agentDir,
       ...(options.sessionsDir ? { sessionsDir: options.sessionsDir } : {}),
-      dispose() {
+      dispose(keepTree = false) {
         if (disposed) return;
         disposed = true;
         for (const [name, baseline] of baselines) writeBackToken(path, source, name, baseline);
-        removeTree(path);
+        if (!keepTree) removeTree(path);
       },
     };
   } catch (error) {

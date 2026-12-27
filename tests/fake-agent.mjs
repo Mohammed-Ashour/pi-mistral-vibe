@@ -356,5 +356,7 @@ process.stdin.on("data", (chunk) => {
     );
   }
 });
-process.stdin.on("end", () => process.exit(0));
-process.on("SIGTERM", () => process.exit(0));
+// FAKE_EXIT_DELAY_MS: a slow graceful shutdown, like vibe-acp's ~0.65 s.
+const quit = () => setTimeout(() => process.exit(0), Number(process.env.FAKE_EXIT_DELAY_MS ?? 0));
+process.stdin.on("end", quit);
+process.on("SIGTERM", quit);

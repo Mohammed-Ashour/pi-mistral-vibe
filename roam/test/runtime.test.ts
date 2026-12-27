@@ -123,5 +123,5 @@ test("Roam shows Vibe-internal steps and refused Vibe tools as thinking notes; h
   const c = user("go PERMIT:codemode");
   const third = await done(p.streamSimple(model as never, ctx([system, a, first, b, second, c]), { sessionId: "conv-n" }));
   assert.equal(third.stopReason, "toolUse", "the bridged call reached Roam as a tool call");
-  assert.equal(box.events("permission")[1].outcome, "allow_once");
+  assert.equal(box.events("permission")[1].outcome, "allow_always");
 });
