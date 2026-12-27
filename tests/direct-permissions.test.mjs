@@ -66,7 +66,7 @@ test("direct mode: a permission request with the bare name of the call announced
   const [c] = toolCalls(first.message);
   assert.equal(c.name, "read");
   const second = await call(vibe, m, [sys, input, first.message, result(c, "42")]);
-  assert.match(textOf(second.message), /^bare:allow_once:42/);
+  assert.match(textOf(second.message), /^bare:allow_always:42/);
   assert.deepEqual(box.events("permission")[0].toolCall._meta, { tool_name: "read" }, "the request carried the bare name");
 });
 
