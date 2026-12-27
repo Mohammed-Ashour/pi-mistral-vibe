@@ -114,10 +114,6 @@ test("vibe-acp runs on a staged home with the minimal-prompt host-tools profile"
   assert.ok(existsSync(join(env.VIBE_HOME, "oidc_tokens.json")));
   assert.equal(readFileSync(join(box.source, "config.toml"), "utf8"), 'active_model = "fake-one"\n', "the source config is untouched");
   await vibe.close();
-  // close() does not wait for Vibe to exit; a detached reaper removes the home (with its copied
-  // credentials) as soon as the child is gone.
-  const until = Date.now() + 5000;
-  while (existsSync(env.VIBE_HOME) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
   assert.ok(!existsSync(env.VIBE_HOME), "the staged home is removed once Vibe exits");
 });
 
@@ -167,17 +163,16 @@ test("the reported context window makes Pi compact before Vibe does", () => {
   assert.equal(core.toHostModel({ id: "m", name: "m", levels: [], contextWindow: 128_000 }, "p").contextWindow, 112_192);
 });
 
-test("close() does not wait for a slow Vibe shutdown, and the reaper still removes the staged home", async (t) => {
-  const box = sandbox(t, { FAKE_EXIT_DELAY_MS: "1500" });
-  const vibe = makeCore(t, box, { spare: false });
+test("close() forces a stuck Vibe child to exit before removing its staged home", { timeout: 5000 }, async (t) => {
+  const box = sandbox(t, { FAKE_EXIT_DELAY_MS: "20000" });
+  const exits = [];
+  const vibe = makeCore(t, box, { spare: false, debug: (event, data) => { if (event === "exit") exits.push(data); } });
   await call(vibe, model(), [user("hi")]);
   const home = box.events("initialize")[0].env.VIBE_HOME;
-  const started = Date.now();
-  await vibe.close();
-  assert.ok(Date.now() - started < 700, `close() returned in ${Date.now() - started} ms`);
-  assert.ok(existsSync(home), "the home stays while Vibe is still shutting down");
-  const until = Date.now() + 8000;
-  while (existsSync(home) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+
+  await Promise.all([vibe.close(), vibe.close()]);
+
+  assert.equal(exits[0]?.signal, "SIGKILL");
   assert.ok(!existsSync(home), "removed after Vibe exits");
 });
 

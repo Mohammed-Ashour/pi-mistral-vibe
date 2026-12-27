@@ -290,7 +290,7 @@ export function toolNote(added: readonly BridgeTool[], removed: readonly string[
   const lines = ["<tools_changed>"];
   if (added.length > 0) {
     lines.push(`New tools are available. Call them ${direct ? "through " + CALL_TOOL : "inside run_typescript through " + toolRef(CALL_TOOL)}({ name: ..., arguments: {...} }):`);
-    for (const tool of added) lines.push(`- ${tool.hostName}: ${tool.description.replace(/\s+/g, " ").replace(/</g, "‹").replace(/>/g, "›").slice(0, 300)}\n  schema: ${JSON.stringify(tool.inputSchema)}`);
+    for (const tool of added) lines.push(`- ${direct ? tool.name : tool.hostName}: ${tool.description.replace(/\s+/g, " ").replace(/</g, "‹").replace(/>/g, "›").slice(0, 300)}\n  schema: ${JSON.stringify(tool.inputSchema)}`);
   }
   if (removed.length > 0) lines.push(`These tools are no longer available; do not call them: ${removed.join(", ")}`);
   lines.push("</tools_changed>\n");

@@ -332,7 +332,10 @@ const handlers = {
     if (p.configId === "model") { s.model = p.value; if (!models[s.model].includes(s.thinking)) s.thinking = models[s.model][0]; }
     else s[p.configId] = p.value;
     log("config", { session: s.id, id: p.configId, value: p.value });
-    return { configOptions: configOptions(s) };
+    const delay = Number(process.env.FAKE_CONFIG_DELAY_MS ?? 0);
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const options = configOptions(s);
+    return { configOptions: process.env.FAKE_UNCONFIRMED_MODEL === "1" ? options.filter((o) => o.id !== "model") : options };
   },
   async "session/prompt"(p) {
     if (process.env.FAKE_DIRECT === "1" && JSON.stringify(p.prompt).includes("CONFLICT")) {

@@ -31,6 +31,20 @@ test("prewarm creates and configures a session before the first turn; the turn a
   assert.ok(elapsed < 150, `first turn took ${elapsed} ms, less than one start-up`);
 });
 
+test("a turn adopts a spare only after its in-flight model change finishes", async (t) => {
+  const box = sandbox(t, { FAKE_CONFIG_DELAY_MS: "250" });
+  const vibe = makeCore(t, box, { spare: false });
+  await vibe.prewarm({ model: model() });
+  const switching = vibe.prewarm({ model: model("fake-two") });
+  await until(() => box.events("config").some((e) => e.value === "fake-two"));
+
+  await call(vibe, model(), [user("hi")]);
+  await switching;
+
+  assert.equal(box.events("prompt")[0].model, "fake-one");
+  assert.equal(box.events("sessionNew").length, 1, "the turn still reused the spare");
+});
+
 test("a spare process is ready after the first turn, so a second conversation skips start-up", async (t) => {
   const box = sandbox(t);
   const vibe = makeCore(t, box);
@@ -137,8 +151,8 @@ test("closing during start-up spawns nothing later and leaves no temp folders", 
   const vibe = makeCore(t, box);
   const warming = vibe.prewarm({ model: model() });
   await vibe.close();
+  assert.deepEqual(readdirSync(temp), [], "close joins cleanup even when the bridge is still binding");
   await warming;
-  await new Promise((r) => setTimeout(r, 100));
   assert.equal(box.events("initialize").length, 0, "no vibe-acp started after close");
   assert.equal(vibe.pool.processCount, 0);
   assert.deepEqual(readdirSync(temp), []);

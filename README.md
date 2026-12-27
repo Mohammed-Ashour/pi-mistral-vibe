@@ -104,7 +104,7 @@ Safety checks:
 
 Measured on mistral-5-0-flash and mistral-5-0-nano: 11.8% and 10.6% less mean wall time than the normal mode (the Nano interval includes zero), with no extra test failures (see [BENCHMARK.md](BENCHMARK.md#direct-mode)). It relies on Vibe internals, so it stays off by default and pinned to one Vibe release.
 
-Limits: Vibe's 60 s cap on MCP tool calls still applies (the poll path handles longer tools). When Vibe compacts its own context it sends a request without tools, which the request check refuses: that turn fails and the session continues in the normal mode. A stored session from the normal mode is not resumed in direct mode, or the other way round; it replays once instead.
+Limits: Vibe's 60 s cap on MCP tool calls still applies (the poll path handles longer tools). When Vibe compacts its own context it sends a request without tools, which the request check refuses: that turn fails and the session continues in the normal mode. Direct mode replays once after a Pi restart, `/reload`, or `/resume` because the saved checkpoint does not store tool aliases. A session also replays when switching between direct and normal mode.
 
 ## Settings
 
@@ -116,13 +116,14 @@ All optional, read from the environment.
 | `VIBE_HOME` | `~/.vibe` | Vibe home to read config and sign-in from (never written, except refreshed OAuth tokens) |
 | `MISTRAL_VIBE_IDLE_MS` | 900000 (15 min), minimum 60000 | Stop a conversation's idle process after this long |
 | `MISTRAL_VIBE_SPARE` | on, off in print and JSON runs | `0` turns off the spare process, `1` keeps it in print and JSON runs |
-| `MISTRAL_VIBE_EXIT_WAIT` | off | `1` waits for each `vibe-acp` to exit when Pi closes the plugin (about 0.65 s). By default Pi does not wait, and the temporary Vibe home is deleted as soon as Vibe has exited |
 | `MISTRAL_VIBE_NO_PREWARM` | off | `1` turns off prewarming |
 | `MISTRAL_VIBE_MODE` | `ask` | Vibe approval mode set on new sessions. `auto-approve` is not available (the plugin turns it off) |
 | `MISTRAL_VIBE_STEER` | `inline` | `followup` always sends steering as a separate prompt; `off` reproduces the old lost-message bug (diagnostics only). Any other value warns and uses `inline` |
 | `MISTRAL_VIBE_CACHE_DIR` | `~/Library/Caches/mistral-vibe` (macOS), else `$XDG_CACHE_HOME/mistral-vibe` | Model list, prewarm hints, and Vibe's session logs (`sessions/`, 0700, pruned after 30 days) |
 | `MISTRAL_VIBE_DEBUG` | off | Path of a JSONL file (0600) for timing and turn-path events (no message content) |
 | `MISTRAL_VIBE_DIRECT` | off | `1` turns on the experimental direct mode: the model calls Pi's tools directly instead of through `run_typescript`. If it cannot start (anything but Vibe 3.2.9 with harness 0.1.53 installed as a Python console script) or its request check fires, the plugin warns once and uses the normal mode for the rest of the session. Any value other than `1` or `0` warns and leaves it off. See [Direct mode](#direct-mode-experimental) |
+
+On shutdown, Pi and Roam give `vibe-acp` up to 1.5 seconds to exit gracefully before forcing it to stop. The plugin then removes the temporary Vibe home.
 
 Temp folders are named `mistral-vibe-home-<pid>-*` and `mistral-vibe-cwd-<pid>-*` (0700). The staged home holds copies of Vibe's OAuth tokens, so each start removes those whose process is gone (after a crash or `kill -9`).
 
@@ -134,7 +135,7 @@ tests/roam.sh                                     # Roam plugin check, type chec
 MISTRAL_VIBE_LIVE=1 node tests/live-smoke.mjs     # tiny prompts and one file read, real vibe-acp
 ```
 
-`tests/roam.sh` copies the folder to a temp directory and links the app's `node_modules` there, so this folder never gets a `node_modules`. CI runs it on Ubuntu against the npm-installed development dependency instead (`PI_ROAM_MODULES=node_modules ROAM_STRICT=1`; strict mode fails when Pi Roam or `tsc` is missing). The live smoke test copies `~/.vibe`'s top-level files into a temp folder and never writes to `~/.vibe`. Its last step asks Vibe to read a file and fails unless the read reaches the host as a tool call, Vibe's reply gives the file's secret word, and at least one session journal was read and holds no `runtime_builtin` call. The temp folder is removed on every exit path. Numbers are in `BENCHMARK.md`.
+`tests/roam.sh` copies the folder to a temp directory and links the app's `node_modules` there, so this folder never gets a `node_modules`. CI runs it on Ubuntu against the npm-installed development dependency instead (`PI_ROAM_MODULES=node_modules ROAM_STRICT=1`; strict mode fails when Pi Roam or `tsc` is missing). The live smoke test copies `~/.vibe`'s top-level files into a temp folder and never writes to `~/.vibe`. Its last step exposes a read tool that can only read the generated fixture. The test requires a successful fixture read through the host, the expected answer, and a model call with no builtin tool intents in the host-tools session's own journal. The temp folder is removed on completion or a reported error. Numbers are in `BENCHMARK.md`.
 
 ## Security
 

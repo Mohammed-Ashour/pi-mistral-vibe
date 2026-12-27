@@ -20,6 +20,7 @@
 
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { aliases } from "./direct.ts";
 import type { ToolDef } from "./types.ts";
 
 export const BRIDGE_SERVER = "pi";
@@ -95,8 +96,7 @@ function objectSchema(value: unknown): Record<string, unknown> {
 }
 
 export function toolFingerprint(tool: BridgeTool): string {
-  // The name too: if a collision suffix moves to another host tool, Vibe's listed name must not keep
-  // pointing at the old one.
+  // Include the exposed name so a fresh listing can be compared with the previous one.
   return JSON.stringify([tool.hostName, tool.name, tool.description, tool.inputSchema]);
 }
 
@@ -173,34 +173,40 @@ function limit(result: BridgeResult): BridgeResult {
 
 interface Escalation { hostName: string; result?: BridgeResult; wake?: () => void }
 
+interface Registry {
+  token: string;
+  tools: readonly BridgeTool[];
+  directNames: Map<string, string>;
+  listedTools?: readonly BridgeTool[];
+}
+
+function emptyRegistry(names?: ReadonlyMap<string, string>): Registry {
+  return { token: randomBytes(24).toString("hex"), tools: [], directNames: new Map(names) };
+}
+
 export class Bridge {
-  readonly descriptor: { name: string; type: "http"; url: string; headers: { name: string; value: string }[] };
   direct = false;
-  /** The tools returned by the most recent `tools/list`: what Vibe can call directly. Reset per session. */
-  listedTools: readonly BridgeTool[] | undefined;
   /** Receives each call; returns false when no session is accepting calls. */
   onPark: ((park: Park) => boolean) | undefined;
   /** Called on every tools/list (tests and diagnostics). */
   onList: ((names: readonly string[]) => void) | undefined;
-  private registry: BridgeTool[] = [];
+  private registry = emptyRegistry();
   private readonly parks = new Map<string, (result: BridgeResult) => void>();
   private readonly escalations = new Map<string, Escalation>();
   private readonly server: Server;
-  private readonly token: string;
+  private readonly url: string;
   private readonly escalateAfterMs: number;
   private readonly pollWaitMs: number;
   private closing = false;
 
-  private constructor(server: Server, port: number, token: string, options: BridgeOptions) {
+  private constructor(server: Server, port: number, options: BridgeOptions) {
     this.server = server;
-    this.token = token;
     this.escalateAfterMs = options.escalateAfterMs ?? 45_000;
     this.pollWaitMs = options.pollWaitMs ?? 45_000;
-    this.descriptor = { name: BRIDGE_SERVER, type: "http", url: `http://127.0.0.1:${port}${PATH}`, headers: [{ name: TOKEN_HEADER, value: token }] };
+    this.url = `http://127.0.0.1:${port}${PATH}`;
   }
 
   static async start(options: BridgeOptions = {}): Promise<Bridge> {
-    const token = randomBytes(24).toString("hex");
     let bridge: Bridge | undefined;
     const server = createServer((req, res) => { void bridge?.handle(req, res); });
     // Parked calls hold their request open; Node's default 300 s request timeout must not cut them.
@@ -215,16 +221,37 @@ export class Bridge {
       throw new Error("MCP bridge did not bind a TCP port");
     }
     server.unref();
-    bridge = new Bridge(server, address.port, token, options);
+    bridge = new Bridge(server, address.port, options);
     return bridge;
   }
 
+  get descriptor() {
+    return { name: BRIDGE_SERVER, type: "http" as const, url: this.url, headers: [{ name: TOKEN_HEADER, value: this.registry.token }] };
+  }
+
   get tools(): readonly BridgeTool[] {
-    return this.registry;
+    return this.registry.tools;
+  }
+
+  /** The last tools/list in the current ACP session. */
+  get listedTools(): readonly BridgeTool[] | undefined {
+    return this.registry.listedTools;
+  }
+
+  get directNames(): ReadonlyMap<string, string> {
+    return this.registry.directNames;
+  }
+
+  /** A new descriptor prevents an old MCP client from calling into this session on a reused process. */
+  beginSession(tools: readonly BridgeTool[], names?: ReadonlyMap<string, string>): () => void {
+    const previous = this.registry;
+    this.registry = emptyRegistry(names);
+    this.setTools(tools);
+    return () => { this.registry = previous; };
   }
 
   setTools(tools: readonly BridgeTool[]): void {
-    this.registry = [...tools];
+    this.registry.tools = this.direct ? aliases(tools, this.registry.directNames) : [...tools];
   }
 
   get pendingCount(): number {
@@ -265,7 +292,7 @@ export class Bridge {
   private advertised(): { name: string; description: string; inputSchema: Record<string, unknown> }[] {
     const secs = Math.round(this.escalateAfterMs / 1000);
     return [
-      ...this.registry.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
+      ...this.tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
       {
         name: CALL_TOOL,
         description: "Call a host tool by name. Use this only for tools you were told were added after the conversation started; call every other tool directly.",
@@ -286,19 +313,32 @@ export class Bridge {
     ];
   }
 
+  private metaTool(raw: string): BridgeTool | undefined {
+    const wanted = raw.replace(/^(tools\.)?(mcp_pi\.|pi_)/, "");
+    if (!this.direct) return this.tools.find(t => t.hostName === wanted || t.name === wanted);
+    const qualified = raw.replace(/^(tools\.)?mcp_pi\.|^tools\.(?=pi_)/, "");
+    // Exact aliases win over host names and the legacy pi_ prefix. A retired alias stops lookup too.
+    for (const name of [raw, qualified]) {
+      if (this.directNames.has(name)) return this.tools.find(t => t.name === name);
+    }
+    const host = this.tools.find(t => t.hostName === raw);
+    if (host) return host;
+    if (this.directNames.has(wanted)) return this.tools.find(t => t.name === wanted);
+    return this.tools.find(t => t.hostName === wanted);
+  }
+
   private async callTool(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<BridgeResult> {
     if (name === POLL_TOOL) return this.poll(typeof args.callId === "string" ? args.callId : "", signal);
     let tool: BridgeTool | undefined;
     let callArgs = args;
     if (name === CALL_TOOL) {
-      const wanted = typeof args.name === "string" ? args.name.replace(/^(tools\.)?(mcp_pi\.|pi_)/, "") : "";
-      if (this.direct) tool = this.registry.find(t => t.hostName === args.name || t.name === args.name);
-      tool ??= this.registry.find((t) => t.hostName === wanted || t.name === wanted);
+      const wanted = typeof args.name === "string" ? args.name : "";
+      tool = this.metaTool(wanted);
       const inner = args.arguments;
       callArgs = inner && typeof inner === "object" && !Array.isArray(inner) ? (inner as Record<string, unknown>) : {};
-      if (!tool) return text(`Unknown or removed tool: ${wanted || "(no name)"}. Available: ${this.registry.map((t) => t.hostName).join(", ")}`, true);
+      if (!tool) return text(`Unknown or removed tool: ${wanted || "(no name)"}. Available: ${this.tools.map((t) => this.direct ? t.name : t.hostName).join(", ")}`, true);
     } else {
-      tool = this.registry.find((t) => t.name === name);
+      tool = this.tools.find((t) => t.name === name);
       if (!tool) return text(`The tool ${name} is no longer available in this conversation.`, true);
     }
     const handler = this.onPark;
@@ -372,11 +412,11 @@ export class Bridge {
     return record.result;
   }
 
-  private authorized(req: IncomingMessage): boolean {
+  private authorized(req: IncomingMessage, registry: Registry): boolean {
     const host = String(req.headers.host ?? "127.0.0.1").toLowerCase();
     if (!/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)) return false;
     const supplied = Buffer.from(String(req.headers[TOKEN_HEADER] ?? ""));
-    const expected = Buffer.from(this.token);
+    const expected = Buffer.from(registry.token);
     return supplied.length === expected.length && timingSafeEqual(supplied, expected);
   }
 
@@ -384,7 +424,8 @@ export class Bridge {
     try {
       if (this.closing) { res.writeHead(503).end(); return; }
       if (new URL(req.url ?? "/", "http://127.0.0.1").pathname !== PATH) { res.writeHead(404).end(); return; }
-      if (!this.authorized(req)) { res.writeHead(401).end(); return; }
+      const registry = this.registry;
+      if (!this.authorized(req, registry)) { res.writeHead(401).end(); return; }
       if (req.method === "DELETE") { res.writeHead(200).end(); return; }
       if (req.method !== "POST") { res.writeHead(405, { Allow: "POST, DELETE" }).end(); return; }
       const body = await readBody(req);
@@ -395,6 +436,7 @@ export class Bridge {
       const replies: unknown[] = [];
       let sessionHeader: string | undefined;
       for (const message of messages) {
+        if (registry !== this.registry) { res.writeHead(401).end(); return; }
         if (!message || typeof message !== "object" || typeof message.method !== "string") continue;
         if (message.method === "initialize") sessionHeader = randomBytes(12).toString("hex");
         const reply = await this.dispatch(message, abort.signal);
@@ -427,7 +469,7 @@ export class Bridge {
         return ok({});
       case "tools/list": {
         const tools = this.advertised();
-        this.listedTools = [...this.registry];
+        this.registry.listedTools = this.tools;
         this.onList?.(tools.map((t) => t.name));
         return ok({ tools });
       }

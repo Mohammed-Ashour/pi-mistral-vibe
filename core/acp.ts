@@ -149,7 +149,13 @@ export class AcpConnection {
       // holding the pipe open must not keep us waiting forever, hence the fallback after "exit".
       child.on("close", finish);
       child.on("exit", (code, signal) => {
-        const fallback = setTimeout(() => finish(code, signal), 1000);
+        const fallback = setTimeout(() => {
+          if (this.exited) return;
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(code, signal);
+        }, 1000);
         (fallback as { unref?: () => void }).unref?.();
       });
       child.on("error", (error) => {
@@ -215,16 +221,6 @@ export class AcpConnection {
 
   get supportsImages(): boolean {
     return this.init?.agentCapabilities?.promptCapabilities?.image === true;
-  }
-
-  /** Ask the agent to stop (stdin EOF + SIGTERM) without waiting: it finishes its own graceful shutdown. */
-  detach(): void {
-    const child = this.child;
-    if (!child || this.exited) return;
-    try { child.stdin?.end(); } catch { /* already closed */ }
-    child.kill("SIGTERM");
-    for (const stream of [child.stdin, child.stdout, child.stderr] as any[]) stream?.unref?.();
-    child.unref();
   }
 
   /** Terminate the process: SIGTERM, then SIGKILL after `graceMs`. Idempotent. */

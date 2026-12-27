@@ -19,12 +19,12 @@
 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { aliases, DIRECT_CONFLICT, DIRECT_GATE_EXIT, directInterpreter, launcher } from "./direct.ts";
+import { DIRECT_CONFLICT, DIRECT_GATE_EXIT, directInterpreter, launcher } from "./direct.ts";
 import { AcpClosedError, AcpConnection, abortError, type AcpConfigOption, type AcpContent, type AcpPromptResult, type AcpUpdate } from "./acp.ts";
 import {
   Bridge, bridgeToolOf, mergeCallInfo, metaToolName, toolFingerprint, type BridgeResult, type BridgeTool, type McpContent, type Park, type ToolCallInfo,
 } from "./bridge.ts";
-import { cacheDir, findVibeAcp, makeTempDir, removeTree, removeTreesAfterExit, resolveVibeHome, stageHome, sweepStaleTemp, vibeEnv, type StagedHome } from "./home.ts";
+import { cacheDir, findVibeAcp, makeTempDir, removeTree, resolveVibeHome, stageHome, sweepStaleTemp, vibeEnv, type StagedHome } from "./home.ts";
 import {
   PromptBuilder, capImages, fingerprint, hasContent, ignorable, isPrefix, renderDelta, renderReplay, renderSystemUpdate, resultContent,
   steeringContent, toolNote, type SystemRenderer,
@@ -44,6 +44,7 @@ const START_TIMEOUT_MS = 60_000;
 const SESSION_TIMEOUT_MS = 60_000;
 const CONFIG_TIMEOUT_MS = 30_000;
 const CLOSED_MESSAGE = "The Mistral Vibe pool is closed.";
+const TURN_RELEASED = Object.assign(new Error("The conversation was closed."), { name: "AbortError" });
 
 export type SteerMode = "inline" | "followup" | "off";
 const STEER_MODES: readonly SteerMode[] = ["inline", "followup", "off"];
@@ -149,6 +150,8 @@ interface Proc {
   bridge: Bridge;
   cwd: string;
   ready: Promise<void>;
+  bridgeReady: Promise<Bridge>;
+  stopping?: Promise<void>;
   authenticated?: boolean;
   dead: boolean;
   /** The agent reports structured tool names (Vibe 3.x `_meta.tool_name`), so a title alone no longer identifies a bridged call. */
@@ -156,6 +159,7 @@ interface Proc {
 }
 
 interface PromptState { done: boolean; result?: AcpPromptResult; error?: Error; cancelSent?: boolean }
+interface Acquisition { released?: boolean; cleanup?: Promise<void> }
 
 interface Worker {
   proc: Proc;
@@ -189,11 +193,11 @@ interface Worker {
 
 interface Snapshot {
   direct: boolean;
+  directNames?: ReadonlyMap<string, string>;
   sessionId: string;
   synced: string[];
   undelivered: Msg[];
   told?: Map<string, string>;
-  applied: Worker["applied"];
   interrupted?: boolean;
 }
 
@@ -252,8 +256,11 @@ export class VibePool {
   private readonly snapshots = new Map<string, Snapshot>();
   private readonly seeds = new Map<string, ResumePoint>();
   private readonly chains = new Map<string, Promise<unknown>>();
+  private readonly pendingTurns = new Map<string, Set<AbortController>>();
+  private readonly acquisitions = new Map<string, Set<Acquisition>>();
   private readonly procs = new Set<Proc>();
   private closed = false;
+  private closing: Promise<void> | undefined;
   /** Last-resort cleanup when the host exits without closing the pool: kill children, remove temp folders. */
   private readonly onProcessExit = () => {
     for (const proc of this.procs) {
@@ -298,13 +305,13 @@ export class VibePool {
     if (this.closed) throw new Error(CLOSED_MESSAGE);
     if (!this.home) {
       if (!swept) { swept = true; sweepStaleTemp(); }
-      process.once("exit", this.onProcessExit);
       const sessionsDir = this.options.sessionsDir === false ? undefined : this.options.sessionsDir ?? join(cacheDir(this.env), "sessions");
       this.home = stageHome({
         sourceHome: this.options.sourceHome ?? resolveVibeHome(this.env),
         compactThresholds: this.options.compactThresholds?.(),
         ...(sessionsDir ? { sessionsDir } : {}),
       });
+      process.once("exit", this.onProcessExit);
     }
     return this.home;
   }
@@ -363,7 +370,7 @@ export class VibePool {
       const bridge = await bridgePromise;
       proc.bridge = bridge;
       bridge.direct = !!python;
-      if (proc.dead) { await bridge.close(); throw new Error(CLOSED_MESSAGE); }
+      if (proc.dead) throw new Error(CLOSED_MESSAGE);
       conn.start();
       await conn.initialize({ name: this.options.clientName ?? "pi", version: this.options.clientVersion ?? "mistral-vibe" }, undefined, START_TIMEOUT_MS);
       this.log("initialize", { ms: Date.now() - started, pid: conn.pid });
@@ -372,18 +379,19 @@ export class VibePool {
         if (status && typeof status.authenticated === "boolean") proc.authenticated = status.authenticated;
       }, () => undefined);
     })();
-    proc = { direct: !!python, conn, bridge: undefined as unknown as Bridge, cwd, ready, dead: false };
+    proc = { direct: !!python, conn, bridge: undefined as unknown as Bridge, cwd, ready, bridgeReady: bridgePromise, dead: false };
     // A process that failed to start is cleaned up at once (temp folder, bridge, child).
     ready.catch(() => { void this.killProc(proc); });
     this.procs.add(proc);
     return proc;
   }
 
-  private async killProc(proc: Proc): Promise<void> {
+  private killProc(proc: Proc): Promise<void> {
     proc.dead = true;
-    this.procs.delete(proc);
-    await Promise.allSettled([proc.conn.close(), proc.bridge?.close()]);
-    removeTree(proc.cwd);
+    return proc.stopping ??= Promise.allSettled([proc.conn.close(), proc.bridgeReady.then((bridge) => bridge.close())]).then(() => {
+      removeTree(proc.cwd);
+      this.procs.delete(proc);
+    });
   }
 
   private onExit(proc: Proc, code: number | null, signal: string | null): void {
@@ -480,7 +488,10 @@ export class VibePool {
     this.lastWarm = { ...this.lastWarm, ...wanted };
     const live = key ? this.workers.get(key) : undefined;
     const jobs: Promise<unknown>[] = [];
-    if (live) jobs.push(this.enqueue(key!, () => this.configure(live, wanted)).catch(() => undefined));
+    if (live) jobs.push(this.enqueue(key!, async () => {
+      if (this.workers.get(key!) !== live || live.proc.dead || (live.prompt && !live.prompt.done)) return;
+      await this.configure(live, wanted).catch(() => { if (!this.closed) this.replace(live, key!); });
+    }).catch(() => undefined));
     if (this.warmTimer) { clearTimeout(this.warmTimer); this.warmTimer = undefined; }
     if (this.warm) {
       jobs.push(this.reconfigureWarm());
@@ -504,8 +515,15 @@ export class VibePool {
     return pending.then(async (value) => {
       if (!value || this.closed || this.warm !== pending || this.warmGen !== taken) return;
       if ("sessionId" in value) {
-        if (this.lastWarm.tools && !value.proc.bridge.listedTools) value.proc.bridge.setTools(value.proc.direct ? aliases(this.lastWarm.tools) : this.lastWarm.tools);
-        await this.configure(value, this.lastWarm).catch(() => undefined);
+        if (this.lastWarm.tools && !value.proc.bridge.listedTools) value.proc.bridge.setTools(this.lastWarm.tools);
+        const gen = ++this.warmGen;
+        // A turn that takes this spare must wait for the in-flight model change.
+        const configured = this.configure(value, this.lastWarm).then(
+          () => this.settleSpare(gen, value),
+          (error) => this.dropSpare(value, error, gen),
+        );
+        this.warm = configured;
+        await configured;
       } else if (this.lastWarm.model) {
         const gen = ++this.warmGen;
         const primed = this.primeSession(value, this.lastWarm).then((worker) => this.settleSpare(gen, worker), (error) => this.dropSpare(value, error, gen));
@@ -551,8 +569,7 @@ export class VibePool {
   }
 
   private async primeSession(proc: Proc, request: WarmRequest): Promise<Worker> {
-    if (request.tools) proc.bridge.setTools(proc.direct ? aliases(request.tools) : request.tools);
-    const worker = await this.newSession(proc);
+    const worker = await this.newSession(proc, request.tools ?? []);
     await this.configure(worker, request);
     this.log("warm.ready", { model: worker.applied.model, thinking: worker.applied.thinking });
     return worker;
@@ -580,7 +597,7 @@ export class VibePool {
    * Take the spare (waiting for it if it is still starting), or start a process now. An abort
    * returns at once; the process keeps starting in the background and becomes the spare.
    */
-  private async takeWarm(signal?: AbortSignal): Promise<Worker | Proc> {
+  private async takeWarm(key: string, signal?: AbortSignal): Promise<Worker | Proc> {
     signal?.throwIfAborted();
     const pending = this.warm;
     this.clearWarm();
@@ -592,10 +609,28 @@ export class VibePool {
         return fresh();
       })
       : fresh();
+    const acquisition: Acquisition = {};
+    const pendingForKey = this.acquisitions.get(key) ?? new Set<Acquisition>();
+    pendingForKey.add(acquisition);
+    this.acquisitions.set(key, pendingForKey);
+    const forget = () => {
+      pendingForKey.delete(acquisition);
+      if (pendingForKey.size === 0) this.acquisitions.delete(key);
+    };
     try {
-      return await raceAbort(candidate, signal);
+      const value = await raceAbort(candidate, signal);
+      forget();
+      return value;
     } catch (error) {
-      if (signal?.aborted) candidate.then((value) => this.offerSpare(value), () => undefined);
+      if (signal?.aborted) {
+        // Esc can end the turn before startup ends. Keep the acquisition visible to release().
+        acquisition.cleanup = candidate.then((value) => {
+          if (acquisition.released && !this.spareOn) return this.killProc(procOf(value));
+          this.offerSpare(value);
+        }, () => undefined).finally(forget);
+      } else {
+        forget();
+      }
       throw error;
     }
   }
@@ -610,9 +645,9 @@ export class VibePool {
     };
   }
 
-  private async newSession(proc: Proc, signal?: AbortSignal): Promise<Worker> {
+  private async newSession(proc: Proc, tools: readonly BridgeTool[], signal?: AbortSignal): Promise<Worker> {
     const started = Date.now();
-    proc.bridge.listedTools = undefined;
+    proc.bridge.beginSession(tools);
     const result = await proc.conn.request("session/new", { cwd: proc.cwd, mcpServers: [proc.bridge.descriptor] }, { signal, timeoutMs: SESSION_TIMEOUT_MS });
     this.stats.sessionsNew++;
     this.log("session.new", { ms: Date.now() - started });
@@ -628,11 +663,15 @@ export class VibePool {
       if (!option) continue;
       if (option.options && !option.options.some((o) => o.value === value)) continue;
       const started = Date.now();
+      // A sent write can take effect even if the client never receives confirmation.
+      if (id === "model") delete worker.applied.model;
       const result = await worker.proc.conn.request("session/set_config_option", { sessionId: worker.sessionId, configId: id, value, type: "id" }, { signal, timeoutMs: CONFIG_TIMEOUT_MS });
       const options = Array.isArray(result) ? result : result?.configOptions;
-      if (Array.isArray(options)) worker.configOptions = options;
-      worker.applied[id] = value;
-      readApplied(worker);
+      if (id !== "model") worker.applied[id] = value;
+      if (Array.isArray(options)) {
+        worker.configOptions = options;
+        readApplied(worker);
+      }
       this.log("config", { id, value, ms: Date.now() - started });
     }
   }
@@ -682,8 +721,9 @@ export class VibePool {
 
   private snapshotOf(worker: Worker): Snapshot {
     return {
-      direct: worker.proc.direct, sessionId: worker.sessionId, synced: worker.synced, undelivered: worker.undelivered, told: worker.told,
-      applied: { ...worker.applied }, interrupted: worker.interrupted,
+      direct: worker.proc.direct, directNames: worker.proc.direct ? worker.proc.bridge.directNames : undefined,
+      sessionId: worker.sessionId, synced: worker.synced, undelivered: worker.undelivered, told: worker.told,
+      interrupted: worker.interrupted,
     };
   }
 
@@ -722,11 +762,19 @@ export class VibePool {
     this.seeds.delete(key);
     const current = this.workers.get(key);
     if (current) { current.releasing = true; this.wakeAll(current); }
+    const acquisitions = [...(this.acquisitions.get(key) ?? [])];
+    for (const acquisition of acquisitions) acquisition.released = true;
+    for (const turn of this.pendingTurns.get(key) ?? []) turn.abort(TURN_RELEASED);
     return this.enqueue(key, async () => {
-      this.snapshots.delete(key);
-      const worker = this.workers.get(key);
-      if (worker) await this.recycle(worker);
+      if (!this.spareOn) await Promise.all(acquisitions.map((acquisition) => acquisition.cleanup));
+      await this.releaseWorker(key);
     });
+  }
+
+  private async releaseWorker(key: string): Promise<void> {
+    this.snapshots.delete(key);
+    const worker = this.workers.get(key);
+    if (worker) await this.recycle(worker);
   }
 
   /** Where a conversation's Vibe session stands, for hosts that persist it (Pi session entries). */
@@ -743,9 +791,14 @@ export class VibePool {
     if (!this.workers.has(key) && !this.snapshots.has(key)) this.seeds.set(key, point);
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return this.closing ??= this.closeAll();
+  }
+
+  private async closeAll(): Promise<void> {
     this.closed = true;
     if (this.warmTimer) clearTimeout(this.warmTimer);
+    for (const turns of this.pendingTurns.values()) for (const turn of turns) turn.abort(TURN_RELEASED);
     for (const worker of this.workers.values()) {
       if (worker.timer) clearTimeout(worker.timer);
       worker.releasing = true;
@@ -755,26 +808,8 @@ export class VibePool {
     this.snapshots.clear();
     this.seeds.clear();
     this.clearWarm();
-    if (process.env.MISTRAL_VIBE_EXIT_WAIT === "1") {
-      await Promise.allSettled([...this.procs].map((proc) => this.killProc(proc)));
-      this.home?.dispose();
-    } else {
-      // Do not wait for Vibe's graceful shutdown (about 0.65 s on 3.2.9): each child gets EOF and
-      // SIGTERM and finishes on its own. Tokens are written back now; the temp folders (which hold
-      // copied credentials) are deleted by a detached reaper as soon as the children have exited.
-      const pids: number[] = [];
-      const trees: string[] = [];
-      for (const proc of [...this.procs]) {
-        proc.dead = true;
-        this.procs.delete(proc);
-        void proc.bridge?.close();
-        if (proc.conn.pid) pids.push(proc.conn.pid);
-        trees.push(proc.cwd);
-        proc.conn.detach();
-      }
-      if (this.home) { this.home.dispose(true); trees.push(this.home.path); }
-      removeTreesAfterExit(trees, pids);
-    }
+    await Promise.allSettled([...this.procs].map((proc) => this.killProc(proc)));
+    this.home?.dispose();
     this.home = undefined;
     process.off("exit", this.onProcessExit);
   }
@@ -961,6 +996,8 @@ export class VibePool {
             await this.wait(worker, Math.max(1, collectUntil - Date.now()));
             if (signal?.aborted) return "aborted";
           }
+          if (signal?.aborted) return "aborted";
+          if (worker.releasing) return "released";
           return "parked";
         }
         if (!worker.prompt || worker.prompt.done) return "done";
@@ -975,10 +1012,26 @@ export class VibePool {
 
   /** Run one host call. Calls for the same key run one at a time. */
   turn(request: TurnRequest): Promise<TurnResult> {
-    const run = this.enqueue(request.key, () => this.runTurn(request));
+    const { key } = request;
+    const controller = new AbortController();
+    const turns = this.pendingTurns.get(key) ?? new Set<AbortController>();
+    turns.add(controller);
+    this.pendingTurns.set(key, turns);
+    const signal = request.signal ? AbortSignal.any([request.signal, controller.signal]) : controller.signal;
+    const run = this.enqueue(key, async () => {
+      try {
+        return await this.runTurn({ ...request, signal });
+      } finally {
+        turns.delete(controller);
+        if (turns.size === 0) this.pendingTurns.delete(key);
+      }
+    });
     if (request.oneShot) {
-      // A summary's process is not kept for 15 minutes: release it right after the call.
-      void run.then(() => this.release(request.key), () => this.release(request.key)).catch(() => undefined);
+      // A parked turn still owns its ACP prompt, even if the host disabled caching.
+      void this.enqueue(key, async () => {
+        const result = await run.catch(() => undefined);
+        if (result?.kind !== "parked") await this.releaseWorker(key);
+      }).catch(() => undefined);
     }
     return run;
   }
@@ -1033,6 +1086,9 @@ export class VibePool {
         }
       }
       if (deliveries.length > 0) {
+        if (worker.applied.model !== request.model) {
+          throw new Error(`The pending Vibe tool result belongs to ${worker.applied.model}. Finish the turn on that model before switching to ${request.model}.`);
+        }
         path = "resume";
         const lastDelivered = Math.max(...deliveries.map((d) => tail.indexOf(d.result)));
         steer = [...worker.undelivered, ...tail.filter((m, i) => (i > lastDelivered || m.role !== "toolResult") && !(m.role === "toolResult" && worker!.parks.has(m.toolCallId)))];
@@ -1047,7 +1103,8 @@ export class VibePool {
         } else {
           signal?.throwIfAborted();
           worker.parks.clear();
-          blocks = this.deltaBlocks(worker, [...worker.undelivered, ...tail], request);
+          worker.proc.bridge.setTools(request.tools);
+          blocks = this.deltaBlocks(worker, [...worker.undelivered, ...tail]);
           worker.undelivered = [];
         }
       }
@@ -1066,21 +1123,30 @@ export class VibePool {
     const w = worker;
     this.log("turn", { key: request.key, path, tools: request.tools.length, messages: messages.length });
     if (w.timer) clearTimeout(w.timer);
+    let configuring = false;
     try {
       if (w.proc.authenticated === false) {
         throw new Error("Mistral Vibe is not signed in. Run `vibe` in a terminal and sign in, then try again.");
       }
-      if (path !== "resume") await this.configure(w, { model: request.model, thinking: request.thinking, mode: request.mode }, signal);
+      if (path !== "resume") {
+        configuring = true;
+        await this.configure(w, { model: request.model, thinking: request.thinking, mode: request.mode }, signal);
+        if (w.applied.model !== request.model) {
+          throw new Error(`Mistral Vibe did not select ${request.model}. Refresh the model catalog and choose an available model.`);
+        }
+        configuring = false;
+      }
       // Nothing is sent after an abort.
       signal?.throwIfAborted();
     } catch (error) {
-      if (signal?.aborted && path !== "live") {
-        // A session obtained for this turn goes back: the conversation keeps its earlier state.
+      if (path !== "resume" && (configuring || signal?.aborted)) {
+        // A configuration request may still be applying in Vibe after our wait was aborted.
+        // Keep the conversation's resume point, but do not reuse that connection.
         this.workers.delete(request.key);
-        if (priorSnapshot) this.snapshots.set(request.key, priorSnapshot);
-        if (path === "warm" || path === "new") this.offerSpare(w);
-        else { void this.closeSession(w); this.offerSpare(w.proc); }
-      } else {
+        const snapshot = path === "live" ? this.snapshotOf(w) : priorSnapshot;
+        if (snapshot && !this.closed) this.snapshots.set(request.key, snapshot);
+        void this.killProc(w.proc);
+      } else if (!this.closed) {
         this.armReap(w);
       }
       throw error;
@@ -1089,12 +1155,12 @@ export class VibePool {
     w.sink = request;
     request.onStage?.(path === "resume" ? "thinking" : "starting");
     try {
-      w.proc.bridge.setTools(w.proc.direct ? aliases(request.tools) : request.tools);
       w.proc.bridge.onPark = (park) => this.attachPark(w, park);
       const usageBefore = { ...w.usage };
 
       if (path === "resume") {
-        this.deliver(w, deliveries, steer, request);
+        w.proc.bridge.setTools(request.tools);
+        this.deliver(w, deliveries, steer);
       } else {
         w.compaction = false;
         w.interrupted = false;
@@ -1112,11 +1178,11 @@ export class VibePool {
         outcome = await this.boundary(w, signal);
       }
 
-      if (outcome === "aborted" || outcome === "released") {
+      if (outcome === "aborted" || outcome === "released" || signal?.aborted || w.releasing) {
         // Esc returns at once; the cancel settles in the background. The next turn waits for it
         // (briefly) or replaces the process, so two prompts never overlap.
         void this.cancelPrompt(w, 0);
-        throw outcome === "aborted" ? abortError(signal) : Object.assign(new Error("The conversation was closed."), { name: "AbortError" });
+        throw signal?.aborted || outcome === "aborted" ? abortError(signal) : TURN_RELEASED;
       }
       if (outcome === "compaction") {
         await this.cancelPrompt(w, this.cancelGrace());
@@ -1158,10 +1224,12 @@ export class VibePool {
     const seed = this.seeds.get(key);
     if (!seed) return;
     this.seeds.delete(key);
-    if (this.snapshots.has(key) || seed.count > fps.length || seed.count === 0) return;
+    // Persisted points carry no direct alias history. Start a fresh ACP session rather than
+    // resuming one whose old names we might assign to different host tools.
+    if (seed.direct || this.snapshots.has(key) || seed.count > fps.length || seed.count === 0) return;
     const synced = fps.slice(0, seed.count);
     if (hashFingerprints(synced) !== seed.hash) return;
-    this.snapshots.set(key, { direct: seed.direct === true, sessionId: seed.sessionId, synced, undelivered: [], applied: {} });
+    this.snapshots.set(key, { direct: false, sessionId: seed.sessionId, synced, undelivered: [] });
   }
 
   private followUpBlocks(worker: Worker): AcpContent[] {
@@ -1190,9 +1258,9 @@ export class VibePool {
    * reached Vibe (inline), or waits for a follow-up prompt. Results whose MCP request is gone, and
    * steering that found no carrier, are kept as undelivered and sent later, never dropped.
    */
-  private deliver(worker: Worker, deliveries: { park: Park; result: ToolResultMsg }[], steer: Msg[], request: TurnRequest): void {
+  private deliver(worker: Worker, deliveries: { park: Park; result: ToolResultMsg }[], steer: Msg[]): void {
     const images = worker.proc.conn.supportsImages;
-    const note = this.toolChanges(worker, request.tools);
+    const note = this.toolChanges(worker);
     const mode = this.steer;
     const wanted = mode !== "off" && steer.some((m) => hasContent(m, this.render));
     const extra: McpContent[] = [];
@@ -1227,25 +1295,24 @@ export class VibePool {
   }
 
   /** Tell Vibe about tools that changed since it listed them, and remember what it now knows. */
-  private toolChanges(worker: Worker, tools: readonly BridgeTool[]): string {
-    if (worker.proc.direct) tools = aliases(tools);
-    if (!worker.told) {
-      const listed = worker.proc.bridge.listedTools;
-      worker.told = new Map((listed ?? tools).map((t) => [t.hostName, toolFingerprint(t)]));
-      if (!listed) return "";
-    }
-    const current = new Map(tools.map((t) => [t.hostName, t]));
-    const added = tools.filter((t) => worker.told!.get(t.hostName) !== toolFingerprint(t));
-    const removed = [...worker.told.keys()].filter((name) => !current.has(name));
-    worker.told = new Map(tools.map((t) => [t.hostName, toolFingerprint(t)]));
-    return toolNote(added, removed, worker.proc.direct);
+  private toolChanges(worker: Worker): string {
+    const { bridge, direct } = worker.proc;
+    const nameOf = (t: BridgeTool) => direct ? t.name : t.hostName;
+    const fingerprints = (tools: readonly BridgeTool[]) => new Map(tools.map(t => [nameOf(t), toolFingerprint(t)]));
+    const before = worker.told ?? (bridge.listedTools ? fingerprints(bridge.listedTools) : undefined);
+    const current = fingerprints(bridge.tools);
+    worker.told = current;
+    if (!before) return "";
+    const added = bridge.tools.filter(t => before.get(nameOf(t)) !== current.get(nameOf(t)));
+    const removed = [...before.keys()].filter(name => !current.has(name));
+    return toolNote(added, removed, direct);
   }
 
-  private deltaBlocks(worker: Worker, tail: Msg[], request: TurnRequest): AcpContent[] {
+  private deltaBlocks(worker: Worker, tail: Msg[]): AcpContent[] {
     const builder = new PromptBuilder(worker.proc.conn.supportsImages);
     if (worker.interrupted) builder.text(INTERRUPTED_NOTE);
     worker.interrupted = false;
-    const note = this.toolChanges(worker, request.tools);
+    const note = this.toolChanges(worker);
     if (note) builder.text(note);
     renderDelta(builder, tail, this.render);
     if (builder.empty) builder.text("Continue.");
@@ -1253,16 +1320,17 @@ export class VibePool {
   }
 
   private async rebuild(request: TurnRequest, messages: Msg[], fps: string[]): Promise<{ worker: Worker; blocks: AcpContent[]; path: string }> {
-    const warm = await this.takeWarm(request.signal);
+    const warm = await this.takeWarm(request.key, request.signal);
     if (!request.oneShot) this.scheduleSpare();
     const proc = procOf(warm);
     try {
       return await this.rebuildOn(warm, proc, request, messages, fps);
     } catch (error) {
       if (this.workers.get(request.key)?.proc === proc) this.workers.delete(request.key);
-      // An abort mid-handshake leaves a healthy process: keep it as the spare.
-      if (request.signal?.aborted && !proc.dead) this.offerSpare(proc);
-      else await this.killProc(proc);
+      // Aborting a session RPC only stops waiting for its reply. Do not reuse the process while
+      // that RPC can still create or attach a session against its bridge.
+      const stopped = this.killProc(proc);
+      if (!request.signal?.aborted) await stopped;
       throw error;
     }
   }
@@ -1270,26 +1338,24 @@ export class VibePool {
   private async rebuildOn(warm: Worker | Proc, proc: Proc, request: TurnRequest, messages: Msg[], fps: string[]): Promise<{ worker: Worker; blocks: AcpContent[]; path: string }> {
     const signal = request.signal;
     const snapshot = this.snapshots.get(request.key);
-    proc.bridge.setTools(proc.direct ? aliases(request.tools) : request.tools);
 
     // 1. Same conversation after an idle reap or a host restart: resume Vibe's saved session, no replay.
     if (snapshot && snapshot.direct === proc.direct && isPrefix(snapshot.synced, fps) && (proc.conn.can("resume") || proc.conn.can("load"))) {
-      const worker = await this.reopen(warm, proc, snapshot.sessionId, "resume", signal);
+      const worker = await this.reopen(warm, snapshot, "resume", request);
       if (worker) {
         worker.synced = snapshot.synced;
         worker.told = snapshot.told;
-        worker.applied = { ...snapshot.applied, ...worker.applied };
         worker.interrupted = snapshot.interrupted === true;
         this.bind(worker, request.key);
         this.stats.sessionsLoaded++;
-        return { worker, blocks: this.deltaBlocks(worker, [...snapshot.undelivered, ...messages.slice(snapshot.synced.length)], request), path: "loaded" };
+        return { worker, blocks: this.deltaBlocks(worker, [...snapshot.undelivered, ...messages.slice(snapshot.synced.length)]), path: "loaded" };
       }
     }
     this.snapshots.delete(request.key);
 
     // 2. A branch of another conversation (fork, new session from an existing one): fork its Vibe session.
     if (proc.conn.can("fork") && !request.oneShot) {
-      let best: { sessionId: string; synced: string[]; told?: Map<string, string>; applied: Worker["applied"] } | undefined;
+      let best: Worker | Snapshot | undefined;
       for (const candidate of [...this.workers.values(), ...this.snapshots.values()]) {
         if (("proc" in candidate ? candidate.proc.direct : candidate.direct) !== proc.direct) continue;
         const prompt = (candidate as Partial<Worker>).prompt;
@@ -1298,14 +1364,17 @@ export class VibePool {
         if (!best || candidate.synced.length > best.synced.length) best = candidate;
       }
       if (best) {
-        const worker = await this.reopen(warm, proc, best.sessionId, "fork", signal);
-        if (worker) {
-          worker.synced = [...best.synced];
-          worker.told = best.told ? new Map(best.told) : undefined;
+        const { synced, told } = best;
+        const worker = await this.reopen(warm, best, "fork", request);
+        if (worker && best.synced === synced) {
+          worker.synced = [...synced];
+          worker.told = told ? new Map(told) : undefined;
           this.bind(worker, request.key);
           this.stats.sessionsForked++;
-          return { worker, blocks: this.deltaBlocks(worker, messages.slice(best.synced.length), request), path: "forked" };
+          return { worker, blocks: this.deltaBlocks(worker, messages.slice(synced.length)), path: "forked" };
         }
+        // If the source advanced while ACP was forking, the prefix we checked may no longer match.
+        if (worker) await this.closeSession(worker);
       }
     }
 
@@ -1315,8 +1384,9 @@ export class VibePool {
     if ("sessionId" in warm && !warm.proc.dead && !warm.closed) {
       worker = warm;
       path = "warm";
+      proc.bridge.setTools(request.tools);
     } else {
-      worker = await this.newSession(proc, signal);
+      worker = await this.newSession(proc, request.tools, signal);
     }
     this.bind(worker, request.key);
     const lastAssistant = messages.findLastIndex((m) => m.role === "assistant");
@@ -1326,7 +1396,7 @@ export class VibePool {
     if (history.some((m) => m.role !== "system")) this.stats.replays++;
     renderReplay(builder, history, request.systemPrompt, trailing, directTools(proc.bridge.listedTools, proc.bridge.tools), this.render, request.systemPromptComposed, proc.direct);
     worker.told = undefined;
-    const note = this.toolChanges(worker, request.tools);
+    const note = this.toolChanges(worker);
     if (note) builder.text(note);
     if (builder.empty) builder.text("Continue.");
     return { worker, blocks: builder.blocks, path };
@@ -1336,11 +1406,14 @@ export class VibePool {
    * `session/resume` (or `load`) / `session/fork` on a warm process. Undefined when the agent
    * refuses; the warm session is closed only after the reopen worked, so a refusal can still use it.
    */
-  private async reopen(warm: Worker | Proc, proc: Proc, sessionId: string, how: "resume" | "fork", signal?: AbortSignal): Promise<Worker | undefined> {
+  private async reopen(warm: Worker | Proc, source: Worker | Snapshot, how: "resume" | "fork", request: TurnRequest): Promise<Worker | undefined> {
     const started = Date.now();
+    const proc = procOf(warm);
+    const { signal } = request;
+    const { sessionId } = source;
     const shell = this.blankWorker(proc, sessionId, []);
-    const listed = proc.bridge.listedTools;
-    proc.bridge.listedTools = undefined;
+    const names = "proc" in source ? source.proc.bridge.directNames : source.directNames;
+    const restoreRegistry = proc.bridge.beginSession(request.tools, names);
     const params = { sessionId, cwd: proc.cwd, mcpServers: [proc.bridge.descriptor] };
     const options = { signal, timeoutMs: SESSION_TIMEOUT_MS };
     try {
@@ -1364,7 +1437,7 @@ export class VibePool {
       return shell;
     } catch (error) {
       if (signal?.aborted) throw error;
-      proc.bridge.listedTools = listed;
+      restoreRegistry();
       this.log(`session.${how}.failed`, { message: String((error as Error)?.message ?? error) });
       return undefined;
     }
