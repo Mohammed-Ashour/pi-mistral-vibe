@@ -172,11 +172,15 @@ export function renderReplay(builder: PromptBuilder, messages: readonly Msg[], s
   if (systemPrompt.trim()) {
     builder.text(`<system_instructions>\n${systemPrompt.trim()}\n</system_instructions>\n\n`);
   }
-  const history = messages.filter((m) => m.role !== "system" && !ignorable(m));
-  if (history.length > 0) {
+  // A composed prompt holds every system message's current state. Without a composer it is only the
+  // first message's text: a later update in the history is kept at its place, as in the live session.
+  const history = messages.filter((m) => (m.role === "system" ? !composed && !reflectedIn(m, systemPrompt) : !ignorable(m)));
+  if (history.some((m) => m.role !== "system")) {
     builder.text("<conversation_so_far>\nThis conversation started earlier; continue it. Tool calls and results are shown as tags.\n");
     for (const message of history) {
-      if (message.role === "user") {
+      if (message.role === "system") {
+        renderDelta(builder, [message], render);
+      } else if (message.role === "user") {
         builder.text("<user>\n").content(message.content).text("\n</user>\n");
       } else if (message.role === "assistant") {
         const text = textOf(message.content as TextContent[]);
@@ -187,6 +191,8 @@ export function renderReplay(builder: PromptBuilder, messages: readonly Msg[], s
       }
     }
     builder.text("</conversation_so_far>\n\n");
+  } else {
+    renderDelta(builder, history, render);
   }
   // A composed prompt already holds every system message's current state, so none is sent again
   // (an older patch sent after it would look like the latest value). Without a composer the prompt is
