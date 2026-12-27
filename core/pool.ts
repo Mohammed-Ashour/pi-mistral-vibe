@@ -248,6 +248,10 @@ function unref(timer: ReturnType<typeof setTimeout>): void {
   (timer as { unref?: () => void }).unref?.();
 }
 
+/** An extra warm spare: `value` once ready, and the model and thinking it was last set up for. */
+interface Extra { pending: Promise<Worker | Proc | undefined>; value?: Worker | Proc; target?: string }
+const targetOf = (request: WarmRequest): string => `${request.model ?? ""}\u0000${request.thinking ?? ""}`;
+
 export class VibePool {
   readonly options: PoolOptions;
   private readonly env: NodeJS.ProcessEnv;
@@ -266,7 +270,7 @@ export class VibePool {
   private lastWarm: WarmRequest = {};
   private readonly maxSpares: number;
   /** Extra spares beyond the usual one, kept after a burst. Each starts in the background; `value` is set once it is ready. */
-  private extras: { pending: Promise<Worker | Proc | undefined>; value?: Worker | Proc }[] = [];
+  private extras: Extra[] = [];
   /** How many extra spares to keep: the cold starts in the latest burst, capped by `maxSpares - 1`. */
   private extraTarget = 0;
   /** When recent conversations had to start a process on the critical path. */
@@ -544,10 +548,17 @@ export class VibePool {
   private reconfigureExtras(): void {
     for (const extra of this.extras) {
       const value = extra.value;
-      if (!value || !("sessionId" in value)) continue;
-      if ((!this.lastWarm.model || value.applied.model === this.lastWarm.model) && (!this.lastWarm.thinking || value.applied.thinking === this.lastWarm.thinking)) continue;
+      const target = targetOf(this.lastWarm);
+      // Each extra is set up once per model and thinking choice, whatever Vibe accepts.
+      if (!value || !("sessionId" in value) || extra.target === target) continue;
+      extra.target = target;
       extra.value = undefined;
-      extra.pending = this.configure(value, this.lastWarm).then(() => (extra.value = value), (error) => {
+      extra.pending = this.configure(value, this.lastWarm).then(() => {
+        extra.value = value;
+        // Another switch while this one ran: catch up.
+        this.reconfigureExtras();
+        return extra.value ? value : extra.pending;
+      }, (error) => {
         this.extras = this.extras.filter((other) => other !== extra);
         void this.killProc(value.proc);
         this.log("warm.error", { message: String((error as Error)?.message ?? error) });
@@ -655,7 +666,7 @@ export class VibePool {
     this.refillTimer = setTimeout(() => {
       this.refillTimer = undefined;
       while (!this.closed && this.extras.length < this.extraTarget) {
-        const extra: { pending: Promise<Worker | Proc | undefined>; value?: Worker | Proc } = { pending: Promise.resolve(undefined) };
+        const extra: Extra = { pending: Promise.resolve(undefined), target: targetOf(this.lastWarm) };
         extra.pending = this.makeWarm(this.lastWarm).then((value) => {
           extra.value = value;
           // A model or thinking switch while it started: catch up now.

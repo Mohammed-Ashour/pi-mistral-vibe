@@ -329,3 +329,16 @@ test("extras still starting during a model switch come up on the new model", asy
   await vibe.prewarm({ model: model("fake-two") });
   await until(() => vibe.pool["extras"].length === 2 && vibe.pool["extras"].every((extra) => extra.value?.applied?.model === "fake-two"), 10000);
 });
+
+test("two quick model switches leave the extras on the latest model", async (t) => {
+  const box = sandbox(t, { FAKE_CONFIG_DELAY_MS: "200" });
+  const vibe = makeCore(t, box);
+  await burst(vibe, model(), ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2 && vibe.pool["extras"].every((extra) => extra.value));
+  void vibe.prewarm({ model: model("fake-two") });
+  await new Promise((r) => setTimeout(r, 50));
+  // Back to the first model while the extras are still switching to fake-two.
+  await vibe.prewarm({ model: model() });
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.ok(vibe.pool["extras"].every((extra) => extra.value?.applied?.model === "fake-one"), "every extra is back on fake-one");
+});
