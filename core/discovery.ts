@@ -10,7 +10,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { AcpConnection, type AcpConfigOption } from "./acp.ts";
-import { cacheDir, findVibeAcp, makeTempDir, removeTree, resolveVibeHome, stageHome, vibeEnv } from "./home.ts";
+import { cacheDir, findVibeAcp, hostContextWindow, makeTempDir, removeTree, resolveVibeHome, stageHome, vibeEnv } from "./home.ts";
 import { THINKING_LEVELS, type ModelLike, type ThinkingLevel } from "./types.ts";
 
 export const API_ID = "vibe-acp";
@@ -89,7 +89,8 @@ export function toHostModel(info: VibeModelInfo, provider: string): ModelLike {
     reasoning: map !== undefined,
     ...(map ? { thinkingLevelMap: map } : {}),
     input: info.vision === false ? ["text"] : ["text", "image"],
-    contextWindow: info.contextWindow ?? DEFAULT_CONTEXT,
+    // Smaller than Vibe's real window, so the host compacts before Vibe does (see hostContextWindow).
+    contextWindow: hostContextWindow(info.contextWindow ?? DEFAULT_CONTEXT),
     maxTokens: DEFAULT_MAX_TOKENS,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };

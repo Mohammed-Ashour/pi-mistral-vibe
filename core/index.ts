@@ -5,7 +5,7 @@ export {
   API_ID, BASE_URL, DEFAULT_TTL_MS, discoverModels, knownModels, readHints, resolveThinking, thinkingLevelMap, toHostModel,
   probeModels, readVibeCatalog, readCache, writeCache, cacheFile, type VibeModelInfo, type WarmHints,
 } from "./discovery.ts";
-export { findVibeAcp, maxCompactThreshold, makeTempDir, removeTree, resolveVibeHome, cacheDir, sweepStaleTemp } from "./home.ts";
+export { findVibeAcp, hostContextWindow, maxCompactThreshold, makeTempDir, removeTree, resolveVibeHome, cacheDir, sweepStaleTemp } from "./home.ts";
 export { bridgeToolFromTitle, bridgeToolOf, projectTools, type BridgeTool, type ToolCallInfo } from "./bridge.ts";
 export { AGENT_PROFILE_TOML, AGENT_NAME, NATIVE_TOOLS, bridgeNote, signature, toolRef } from "./profile.ts";
 export { MAX_PROMPT_IMAGES, capImages, renderSystemUpdate, type SystemRenderer } from "./transcript.ts";

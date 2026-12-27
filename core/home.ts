@@ -96,6 +96,24 @@ export function maxCompactThreshold(contextWindow: number | undefined): number |
   return Math.trunc(contextWindow) - Math.min(24_000, Math.ceil(contextWindow / 4));
 }
 
+/** Pi's default `compaction.reserveTokens`: it compacts once the context passes window minus this. */
+export const PI_RESERVE_TOKENS = 16_384;
+
+/**
+ * The context window to report to the host. Vibe compacts on its own at maxCompactThreshold, which
+ * ends the turn with an overflow error (the host then compacts and retries). Pi checks before every
+ * model step and compacts at window - reserve, so a window of threshold - margin + reserve makes
+ * Pi's default trigger land a margin before Vibe's: Pi compacts first, between steps. The margin
+ * covers the gap between Pi's token estimate and Vibe's count. Small windows need no change, because
+ * Vibe keeps a quarter of them free, more than Pi's reserve.
+ */
+export function hostContextWindow(contextWindow: number): number {
+  const threshold = maxCompactThreshold(contextWindow);
+  if (threshold === undefined) return contextWindow;
+  const margin = Math.max(8_192, Math.ceil(threshold * 0.05));
+  return Math.min(contextWindow, threshold - margin + PI_RESERVE_TOKENS);
+}
+
 function tryChmod(path: string, mode: number): void {
   try { chmodSync(path, mode); } catch { /* not supported here */ }
 }
