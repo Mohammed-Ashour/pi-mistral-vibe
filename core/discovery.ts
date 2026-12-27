@@ -100,11 +100,20 @@ export function cacheFile(env: NodeJS.ProcessEnv = process.env): string {
   return join(cacheDir(env), "models.json");
 }
 
+/** A cache entry is used only when it has the shape the host model builder expects (hand edits, older caches). */
+function validModel(m: any): m is VibeModelInfo {
+  return typeof m?.id === "string"
+    && typeof m.name === "string"
+    && Array.isArray(m.levels) && m.levels.every((v: unknown) => typeof v === "string")
+    && (m.contextWindow === undefined || (typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow)))
+    && (m.vision === undefined || typeof m.vision === "boolean");
+}
+
 export function readCache(file: string): CachedCatalog | undefined {
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8"));
     if (typeof parsed?.at !== "number" || !Array.isArray(parsed.models)) return undefined;
-    const models = parsed.models.filter((m: any) => typeof m?.id === "string" && Array.isArray(m.levels));
+    const models = parsed.models.filter(validModel);
     return models.length > 0 ? { at: parsed.at, source: String(parsed.source ?? ""), models } : undefined;
   } catch {
     return undefined;
