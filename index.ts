@@ -68,14 +68,19 @@ export default function mistralVibe(pi: ExtensionAPI): void {
   let shownStage: string | undefined;
   let lastSaved: string | undefined;
 
-  const status = (stage: Stage) => {
-    const text = STAGE_TEXT[stage];
-    if (text === shownStage || !ctxRef?.hasUI) return;
-    shownStage = text;
-    try { ctxRef.ui.setStatus(STATUS_KEY, text); } catch { /* UI gone */ }
+  // A context from a replaced session throws on access, `hasUI` included: every read is guarded.
+  const hasUI = (): boolean => {
+    try { return ctxRef?.hasUI === true; } catch { return false; }
   };
 
-  // A context from a replaced session throws on access: treat that as "UI unknown" (spare stays on).
+  const status = (stage: Stage) => {
+    const text = STAGE_TEXT[stage];
+    if (text === shownStage || !hasUI()) return;
+    shownStage = text;
+    try { ctxRef!.ui.setStatus(STATUS_KEY, text); } catch { /* UI gone */ }
+  };
+
+  // Unknown (a replaced session's context) counts as UI: the spare stays on.
   const noUI = (): boolean => {
     try { return ctxRef?.hasUI === false; } catch { return false; }
   };
@@ -90,10 +95,10 @@ export default function mistralVibe(pi: ExtensionAPI): void {
       defaultKey: () => sessionKey,
       onStage: status,
       onNotice: (message) => {
-        if (ctxRef?.hasUI) { try { ctxRef.ui.notify(message, "info"); } catch { /* UI gone */ } }
+        if (hasUI()) { try { ctxRef!.ui.notify(message, "info"); } catch { /* UI gone */ } }
       },
       onWarning: (message) => {
-        if (ctxRef?.hasUI) { try { ctxRef.ui.notify(message, "warning"); return; } catch { /* UI gone */ } }
+        if (hasUI()) { try { ctxRef!.ui.notify(message, "warning"); return; } catch { /* UI gone */ } }
         process.emitWarning(message, { code: "MISTRAL_VIBE_CONFIG" });
       },
     });
@@ -185,7 +190,8 @@ export default function mistralVibe(pi: ExtensionAPI): void {
     const current = core;
     core = undefined;
     shownStage = undefined;
-    if (ctxRef?.hasUI) { try { ctxRef.ui.setStatus(STATUS_KEY, undefined); } catch { /* UI gone */ } }
+    // UI trouble must never skip the process and temp-folder cleanup below.
+    if (hasUI()) { try { ctxRef!.ui.setStatus(STATUS_KEY, undefined); } catch { /* UI gone */ } }
     await current?.close();
   });
   // Pi's cache warmer replays the last request, which would cost a Vibe turn: never warm these models.
