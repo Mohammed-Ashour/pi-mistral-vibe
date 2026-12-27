@@ -139,3 +139,15 @@ test("the direct launcher checks package versions before importing Vibe", async 
   assert.ok(launcher.indexOf('version("mistralai-vibe-harness")') < firstVibeImport);
   assert.match(launcher.slice(firstVibeImport), /check\(__version__ == "3\.2\.9"\)/, "the runtime version is still checked");
 });
+
+test("direct seeds the requested model unless the child already has an override", { skip }, async t => {
+  for (const override of [undefined, "fake-two"]) {
+    const box = sandbox(t, { MISTRAL_VIBE_DIRECT: "1", VIBE_ACTIVE_MODEL: override });
+    const install = fakeInstall();
+    install.directLauncher = 'import os\nassert os.environ.get("VIBE_ACTIVE_MODEL") == ' +
+      JSON.stringify(override ?? "fake-one") + '\n' + install.directLauncher;
+    const vibe = makeCore(t, box, { spare: false, ...install });
+    await call(vibe, model(), [system("test"), user("hi")]);
+    assert.equal(box.events("initialize")[0].env.DIRECT, true);
+  }
+});
