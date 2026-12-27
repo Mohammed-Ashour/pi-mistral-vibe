@@ -24,7 +24,7 @@ import { AcpClosedError, AcpConnection, abortError, type AcpConfigOption, type A
 import {
   Bridge, bridgeToolOf, metaToolName, toolFingerprint, type BridgeResult, type BridgeTool, type McpContent, type Park, type ToolCallInfo,
 } from "./bridge.ts";
-import { cacheDir, findVibeAcp, makeTempDir, removeTree, resolveVibeHome, stageHome, sweepStaleTemp, vibeEnv, type StagedHome } from "./home.ts";
+import { cacheDir, findVibeAcp, makeTempDir, removeTree, removeTreesAfterExit, resolveVibeHome, stageHome, sweepStaleTemp, vibeEnv, type StagedHome } from "./home.ts";
 import {
   PromptBuilder, capImages, fingerprint, hasContent, ignorable, isPrefix, renderDelta, renderReplay, renderSystemUpdate, resultContent,
   steeringContent, toolNote, type SystemRenderer,
@@ -446,7 +446,7 @@ export class VibePool {
     const named = bridgeToolOf(info);
     const bridged = named && (info.toolName || worker?.proc.bridge?.offers(named)) ? named : undefined;
     const options: { optionId: string; kind?: string }[] = Array.isArray(params?.options) ? params.options : [];
-    const allow = options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind?.startsWith("allow"));
+    const allow = (bridged ? options.find((o) => o.optionId === "allow_always") : undefined) ?? options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind?.startsWith("allow"));
     const label = info.toolName ?? info.title ?? id ?? "unknown tool";
     this.log("permission", { tool: label, bridged: Boolean(bridged), allowed: Boolean(bridged && allow) });
     if (bridged && allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
@@ -733,8 +733,26 @@ export class VibePool {
     this.seeds.clear();
     this.warm = undefined;
     this.warmValue = undefined;
-    await Promise.allSettled([...this.procs].map((proc) => this.killProc(proc)));
-    this.home?.dispose();
+    if (process.env.MISTRAL_VIBE_EXIT_WAIT === "1") {
+      await Promise.allSettled([...this.procs].map((proc) => this.killProc(proc)));
+      this.home?.dispose();
+    } else {
+      // Do not wait for Vibe's graceful shutdown (about 0.65 s on 3.2.9): each child gets EOF and
+      // SIGTERM and finishes on its own. Tokens are written back now; the temp folders (which hold
+      // copied credentials) are deleted by a detached reaper as soon as the children have exited.
+      const pids: number[] = [];
+      const trees: string[] = [];
+      for (const proc of [...this.procs]) {
+        proc.dead = true;
+        this.procs.delete(proc);
+        void proc.bridge?.close();
+        if (proc.conn.pid) pids.push(proc.conn.pid);
+        trees.push(proc.cwd);
+        proc.conn.detach();
+      }
+      if (this.home) { this.home.dispose(true); trees.push(this.home.path); }
+      removeTreesAfterExit(trees, pids);
+    }
     this.home = undefined;
     process.off("exit", this.onProcessExit);
   }

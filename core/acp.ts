@@ -217,6 +217,16 @@ export class AcpConnection {
     return this.init?.agentCapabilities?.promptCapabilities?.image === true;
   }
 
+  /** Ask the agent to stop (stdin EOF + SIGTERM) without waiting: it finishes its own graceful shutdown. */
+  detach(): void {
+    const child = this.child;
+    if (!child || this.exited) return;
+    try { child.stdin?.end(); } catch { /* already closed */ }
+    child.kill("SIGTERM");
+    for (const stream of [child.stdin, child.stdout, child.stderr] as any[]) stream?.unref?.();
+    child.unref();
+  }
+
   /** Terminate the process: SIGTERM, then SIGKILL after `graceMs`. Idempotent. */
   async close(graceMs = 1500): Promise<void> {
     const child = this.child;

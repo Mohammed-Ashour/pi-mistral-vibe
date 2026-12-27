@@ -34,15 +34,15 @@ test("a bridged call announced as mcp_pi.<tool> is approved from its id alone an
   const [c] = toolCalls(first.message);
   assert.equal(c.name, "codemode");
   const second = await call(vibe, m, [sys, input, first.message, result(c, "42")]);
-  assert.match(textOf(second.message), /^permit:allow_once:42/);
-  assert.equal(box.events("permission")[0].outcome, "allow_once");
+  assert.match(textOf(second.message), /^permit:allow_always:42/);
+  assert.equal(box.events("permission")[0].outcome, "allow_always");
 });
 
 test('a request_permission titled "Run mcp_pi.call_tool" is approved', async (t) => {
   const box = sandbox(t);
   const vibe = makeCore(t, box, { spare: false });
   const { message } = await call(vibe, model(), [sys, user("go PERMIT_TITLE:Run+mcp_pi.call_tool")]);
-  assert.equal(textOf(message), "title:allow_once");
+  assert.equal(textOf(message), "title:allow_always");
 });
 
 test('"Waiting for approval to run mcp_pi.x" and "pi_x" titles are approved', async (t) => {
@@ -51,10 +51,10 @@ test('"Waiting for approval to run mcp_pi.x" and "pi_x" titles are approved', as
   const m = model();
   const a = user("go PERMIT_TITLE:Waiting+for+approval+to+run+mcp_pi.codemode");
   const first = await call(vibe, m, [sys, a]);
-  assert.equal(textOf(first.message), "title:allow_once");
+  assert.equal(textOf(first.message), "title:allow_always");
   const b = user("go PERMIT_TITLE:pi_codemode");
   const second = await call(vibe, m, [sys, a, first.message, b]);
-  assert.equal(textOf(second.message), "title:allow_once");
+  assert.equal(textOf(second.message), "title:allow_always");
 });
 
 test("a non-bridge tool is refused, by title and when its structured name contradicts its title", async (t) => {
