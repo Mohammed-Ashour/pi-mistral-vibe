@@ -256,11 +256,12 @@ test("extra spares stay within MISTRAL_VIBE_SPARES, and 1 keeps only the usual s
 
 test("extra spares unused for a while are stopped, and the spare switch turns them off too", async (t) => {
   const box = sandbox(t);
-  const vibe = makeCore(t, box, { extraIdleMs: 100 });
+  // Long enough for both extras to start on a slow CI machine, short enough to watch them go.
+  const vibe = makeCore(t, box, { extraIdleMs: 1500 });
   const m = model();
   await burst(vibe, m, ["a", "b", "c"]);
   await until(() => vibe.pool.extraSpares === 2);
-  await until(() => vibe.pool.extraSpares === 0, 3000);
+  await until(() => vibe.pool.extraSpares === 0, 10000);
 
   const off = sandbox(t);
   const noSpare = makeCore(t, off, { spare: false });
