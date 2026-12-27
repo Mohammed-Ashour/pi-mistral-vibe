@@ -423,6 +423,10 @@ export class VibePool {
     const crashed = !proc.dead;
     proc.dead = true;
     this.log("exit", { code, signal });
+    // An extra spare that died is forgotten and replaced, so it is never handed out.
+    const before = this.extras.length;
+    this.extras = this.extras.filter((extra) => !extra.value || procOf(extra.value) !== proc);
+    if (this.extras.length < before) this.fillExtras();
     // Exit 78 is direct mode's dispatch gate: a model request offered tools other than Pi's. The same
     // mismatch would repeat on every turn, so switch the pool to the normal mode and stop the idle
     // direct-mode processes (spare, prewarmed) so the next turn starts in the normal mode.
@@ -518,6 +522,7 @@ export class VibePool {
       await this.configure(live, wanted).catch(() => { if (!this.closed) this.replace(live, key!); });
     }).catch(() => undefined));
     if (this.warmTimer) { clearTimeout(this.warmTimer); this.warmTimer = undefined; }
+    this.reconfigureExtras();
     if (this.warm) {
       jobs.push(this.reconfigureWarm());
     } else if (!live && (this.spareOn || this.workers.size === 0)) {
@@ -530,6 +535,26 @@ export class VibePool {
       jobs.push(this.warm);
     }
     return Promise.all(jobs).then(() => undefined);
+  }
+
+  /**
+   * Bring ready extra spares in line with `lastWarm` in the background; an extra being reconfigured is not
+   * ready, so a turn takes a matching one first. A failure stops that extra, and a refill replaces it.
+   */
+  private reconfigureExtras(): void {
+    for (const extra of this.extras) {
+      const value = extra.value;
+      if (!value || !("sessionId" in value)) continue;
+      if ((!this.lastWarm.model || value.applied.model === this.lastWarm.model) && (!this.lastWarm.thinking || value.applied.thinking === this.lastWarm.thinking)) continue;
+      extra.value = undefined;
+      extra.pending = this.configure(value, this.lastWarm).then(() => (extra.value = value), (error) => {
+        this.extras = this.extras.filter((other) => other !== extra);
+        void this.killProc(value.proc);
+        this.log("warm.error", { message: String((error as Error)?.message ?? error) });
+        this.fillExtras();
+        return undefined;
+      });
+    }
   }
 
   /** Bring the spare's session in line with `lastWarm` (model, thinking, tools). */
