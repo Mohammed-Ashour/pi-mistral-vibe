@@ -5,6 +5,9 @@
  * one warm spare that is already initialized and, once a model is known, already has a session
  * created and configured (model, thinking, mode). A new conversation adopts the spare, so the
  * 2.5-10 s Vibe start-up is paid off the critical path, and a new spare is started in the background.
+ * After a burst of new conversations (several starting at once, such as a batch of subagents), the pool
+ * keeps as many extra spares as there were cold starts in the burst, up to `MISTRAL_VIBE_SPARES` in
+ * total, so the next burst starts warm. Extra spares unused for a few minutes are stopped.
  *
  * Per call, a conversation is one of:
  * - resume: Vibe's prompt is waiting on host tool calls; deliver the results (and any steering the
@@ -34,6 +37,9 @@ import type { Msg, SystemMsg, ToolResultMsg } from "./types.ts";
 const DIRECT_GATE_MESSAGE = "Direct mode stopped this turn before a model request with unexpected tools was sent (nothing from that request ran). The next turn uses the normal mode.";
 
 export const DEFAULT_IDLE_MS = 15 * 60 * 1000;
+/** Cold starts this close together count as one burst when sizing the extra spares. */
+const BURST_WINDOW_MS = 60_000;
+const EXTRA_IDLE_MS = 5 * 60_000;
 export const COMPACTION_MESSAGE =
   "Context window exceeded: Vibe started its own compaction; compact in the host to continue.";
 const INTERRUPTED_NOTE = "[Your previous reply was interrupted by the user before it finished.]\n";
@@ -74,6 +80,10 @@ export interface PoolOptions {
   spare?: boolean;
   /** Delay before starting a replacement spare, so it does not compete with the turn that took the last one. */
   spareDelayMs?: number;
+  /** Most warm spares kept after bursts, counting the usual one. Default 3, or `MISTRAL_VIBE_SPARES`; 1 keeps only the usual spare. */
+  maxSpares?: number;
+  /** Stop extra spares unused for this long. Default 5 min. */
+  extraIdleMs?: number;
   /** Longest wait for sibling tool calls Vibe announced but has not yet sent. Default 20 ms. */
   parkCollectMs?: number;
   escalateAfterMs?: number;
@@ -238,6 +248,10 @@ function unref(timer: ReturnType<typeof setTimeout>): void {
   (timer as { unref?: () => void }).unref?.();
 }
 
+/** An extra warm spare: `value` once ready, and the model and thinking it was last set up for. */
+interface Extra { pending: Promise<Worker | Proc | undefined>; value?: Worker | Proc; target?: string }
+const targetOf = (request: WarmRequest): string => `${request.model ?? ""}\u0000${request.thinking ?? ""}`;
+
 export class VibePool {
   readonly options: PoolOptions;
   private readonly env: NodeJS.ProcessEnv;
@@ -250,8 +264,21 @@ export class VibePool {
   private warmValue: Worker | Proc | undefined;
   /** Bumped whenever the warm slot is taken or replaced: an older completion must not touch a newer spare. */
   private warmGen = 0;
+  /** The generation whose spare is ready to use; a spare being reconfigured has a newer generation. */
+  private warmReadyGen = -1;
   private warmTimer: ReturnType<typeof setTimeout> | undefined;
   private lastWarm: WarmRequest = {};
+  private readonly maxSpares: number;
+  /** Extra spares beyond the usual one, kept after a burst. Each starts in the background; `value` is set once it is ready. */
+  private extras: Extra[] = [];
+  /** How many extra spares to keep: the cold starts in the latest burst, capped by `maxSpares - 1`. */
+  private extraTarget = 0;
+  /** When recent conversations had to start a process on the critical path. */
+  private coldStarts: number[] = [];
+  /** Starts missing extras after the spare delay. */
+  private refillTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Stops the extras when none has been used, nor a burst seen, for `extraIdleMs`. */
+  private expiryTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly workers = new Map<string, Worker>();
   private readonly snapshots = new Map<string, Snapshot>();
   private readonly seeds = new Map<string, ResumePoint>();
@@ -279,6 +306,8 @@ export class VibePool {
     const fromEnv = envNumber(this.env, "MISTRAL_VIBE_IDLE_MS");
     this.idleMs = Math.max(options.idleMs ?? (fromEnv !== undefined ? Math.max(fromEnv, 60_000) : DEFAULT_IDLE_MS), 10);
     this.spareOn = options.spare ?? this.env.MISTRAL_VIBE_SPARE !== "0";
+    const spares = options.maxSpares ?? envNumber(this.env, "MISTRAL_VIBE_SPARES") ?? 3;
+    this.maxSpares = this.spareOn ? Math.max(1, Math.floor(spares)) : 0;
     this.render = options.renderSystem ?? renderSystemUpdate;
     const raw = options.steer ?? this.env.MISTRAL_VIBE_STEER?.trim().toLowerCase();
     if (raw && !STEER_MODES.includes(raw as SteerMode)) {
@@ -398,6 +427,10 @@ export class VibePool {
     const crashed = !proc.dead;
     proc.dead = true;
     this.log("exit", { code, signal });
+    // An extra spare that died is forgotten and replaced, so it is never handed out.
+    const before = this.extras.length;
+    this.extras = this.extras.filter((extra) => !extra.value || procOf(extra.value) !== proc);
+    if (this.extras.length < before) this.fillExtras();
     // Exit 78 is direct mode's dispatch gate: a model request offered tools other than Pi's. The same
     // mismatch would repeat on every turn, so switch the pool to the normal mode and stop the idle
     // direct-mode processes (spare, prewarmed) so the next turn starts in the normal mode.
@@ -493,6 +526,7 @@ export class VibePool {
       await this.configure(live, wanted).catch(() => { if (!this.closed) this.replace(live, key!); });
     }).catch(() => undefined));
     if (this.warmTimer) { clearTimeout(this.warmTimer); this.warmTimer = undefined; }
+    this.reconfigureExtras();
     if (this.warm) {
       jobs.push(this.reconfigureWarm());
     } else if (!live && (this.spareOn || this.workers.size === 0)) {
@@ -505,6 +539,33 @@ export class VibePool {
       jobs.push(this.warm);
     }
     return Promise.all(jobs).then(() => undefined);
+  }
+
+  /**
+   * Bring ready extra spares in line with `lastWarm` in the background; an extra being reconfigured is not
+   * ready, so a turn takes a matching one first. A failure stops that extra, and a refill replaces it.
+   */
+  private reconfigureExtras(): void {
+    for (const extra of this.extras) {
+      const value = extra.value;
+      const target = targetOf(this.lastWarm);
+      // Each extra is set up once per model and thinking choice, whatever Vibe accepts.
+      if (!value || !("sessionId" in value) || extra.target === target) continue;
+      extra.target = target;
+      extra.value = undefined;
+      extra.pending = this.configure(value, this.lastWarm).then(() => {
+        extra.value = value;
+        // Another switch while this one ran: catch up.
+        this.reconfigureExtras();
+        return extra.value ? value : extra.pending;
+      }, (error) => {
+        this.extras = this.extras.filter((other) => other !== extra);
+        void this.killProc(value.proc);
+        this.log("warm.error", { message: String((error as Error)?.message ?? error) });
+        this.fillExtras();
+        return undefined;
+      });
+    }
   }
 
   /** Bring the spare's session in line with `lastWarm` (model, thinking, tools). */
@@ -535,7 +596,7 @@ export class VibePool {
 
   /** A primed spare is the slot's value, unless the slot was taken or replaced meanwhile. */
   private settleSpare<T extends Worker | Proc>(gen: number, value: T): T {
-    if (gen === this.warmGen) this.warmValue = value;
+    if (gen === this.warmGen) { this.warmValue = value; this.warmReadyGen = gen; }
     return value;
   }
 
@@ -584,6 +645,88 @@ export class VibePool {
     unref(this.warmTimer);
   }
 
+  /**
+   * A conversation found no spare. Two or more cold starts within one burst window size the extra
+   * spares, so a burst like this one starts warm next time.
+   */
+  private noteColdStart(): void {
+    if (this.maxSpares <= 1) return;
+    const now = Date.now();
+    this.coldStarts = [...this.coldStarts.filter((at) => now - at < BURST_WINDOW_MS), now];
+    // One cold start is just a conversation that came before its spare was ready; two or more are a burst.
+    if (this.coldStarts.length < 2) return;
+    this.extraTarget = Math.min(this.maxSpares - 1, Math.max(this.extraTarget, this.coldStarts.length));
+    this.renewExtras();
+    this.fillExtras();
+  }
+
+  /** Start missing extras after the spare delay, so they don't compete with the turns starting now. */
+  private fillExtras(): void {
+    if (this.closed || this.extraTarget === 0 || this.refillTimer) return;
+    this.refillTimer = setTimeout(() => {
+      this.refillTimer = undefined;
+      while (!this.closed && this.extras.length < this.extraTarget) {
+        const extra: Extra = { pending: Promise.resolve(undefined), target: targetOf(this.lastWarm) };
+        extra.pending = this.makeWarm(this.lastWarm).then((value) => {
+          extra.value = value;
+          // A model or thinking switch while it started: catch up now.
+          this.reconfigureExtras();
+          return extra.value ? value : extra.pending;
+        }, (error) => {
+          this.log("warm.error", { message: String(error?.message ?? error) });
+          this.extras = this.extras.filter((other) => other !== extra);
+          return undefined;
+        });
+        this.extras.push(extra);
+      }
+    }, this.options.spareDelayMs ?? 1000);
+    unref(this.refillTimer);
+  }
+
+  /** Keep the extras for another `extraIdleMs`: an extra was used, or a burst was seen. */
+  private renewExtras(): void {
+    if (this.expiryTimer) clearTimeout(this.expiryTimer);
+    this.expiryTimer = setTimeout(() => { this.expiryTimer = undefined; void this.dropExtras(); }, this.options.extraIdleMs ?? EXTRA_IDLE_MS);
+    unref(this.expiryTimer);
+  }
+
+  /** Stop every extra spare and forget the burst size; the pool goes back to one spare. */
+  private async dropExtras(): Promise<void> {
+    if (this.refillTimer) { clearTimeout(this.refillTimer); this.refillTimer = undefined; }
+    if (this.expiryTimer) { clearTimeout(this.expiryTimer); this.expiryTimer = undefined; }
+    const extras = this.extras;
+    this.extras = [];
+    this.extraTarget = 0;
+    this.coldStarts = [];
+    await Promise.all(extras.map(async ({ pending }) => {
+      const value = await pending;
+      if (value) await this.killProc(procOf(value));
+    }));
+  }
+
+  /**
+   * The spare a new conversation takes: the usual one when it is ready, else a ready extra, else the
+   * usual one still starting, else an extra still starting. Taking an extra renews the extras.
+   */
+  private pickSpare(): Promise<Worker | Proc | undefined> | undefined {
+    const ready = this.extras.findIndex((extra) => extra.value);
+    if (this.warm && ((this.warmValue && this.warmReadyGen === this.warmGen) || ready < 0)) {
+      const pending = this.warm;
+      this.clearWarm();
+      return pending;
+    }
+    const index = ready >= 0 ? ready : this.extras.length ? 0 : -1;
+    if (index < 0) return undefined;
+    const [extra] = this.extras.splice(index, 1);
+    this.renewExtras();
+    return extra!.pending;
+  }
+
+  /** Live extra spares (tests and status). */
+  get extraSpares(): number {
+    return this.extras.length;
+  }
+
   /** Make an unused process (or primed session) the spare, or stop it when there is no room. */
   private offerSpare(value: Worker | Proc): void {
     const proc = procOf(value);
@@ -591,16 +734,21 @@ export class VibePool {
     this.warmGen++;
     this.warm = Promise.resolve(value);
     this.warmValue = value;
+    this.warmReadyGen = this.warmGen;
   }
 
   /**
    * Take the spare (waiting for it if it is still starting), or start a process now. An abort
    * returns at once; the process keeps starting in the background and becomes the spare.
    */
-  private async takeWarm(key: string, signal?: AbortSignal): Promise<Worker | Proc> {
+  private async takeWarm(key: string, signal?: AbortSignal, oneShot = false): Promise<Worker | Proc> {
     signal?.throwIfAborted();
-    const pending = this.warm;
-    this.clearWarm();
+    const pending = this.pickSpare();
+    // One-off calls (summaries) neither count toward a burst nor top up the extras.
+    if (!oneShot) {
+      if (!pending) this.noteColdStart();
+      else this.fillExtras();
+    }
     const fresh = () => this.startProc();
     const candidate: Promise<Worker | Proc> = pending
       ? pending.then((value) => {
@@ -744,7 +892,8 @@ export class VibePool {
     this.stats.reaped++;
     this.log("reap", { key: worker.key });
     await this.killProc(worker.proc);
-    // With nothing left to serve, the spare goes too.
+    // With nothing left to serve, the spares go too.
+    if (this.workers.size === 0) await this.dropExtras();
     if (this.workers.size === 0 && this.warm) {
       const warm = this.warm;
       this.clearWarm();
@@ -798,6 +947,9 @@ export class VibePool {
   private async closeAll(): Promise<void> {
     this.closed = true;
     if (this.warmTimer) clearTimeout(this.warmTimer);
+    if (this.refillTimer) clearTimeout(this.refillTimer);
+    if (this.expiryTimer) clearTimeout(this.expiryTimer);
+    this.extras = [];
     for (const turns of this.pendingTurns.values()) for (const turn of turns) turn.abort(TURN_RELEASED);
     for (const worker of this.workers.values()) {
       if (worker.timer) clearTimeout(worker.timer);
@@ -1320,7 +1472,7 @@ export class VibePool {
   }
 
   private async rebuild(request: TurnRequest, messages: Msg[], fps: string[]): Promise<{ worker: Worker; blocks: AcpContent[]; path: string }> {
-    const warm = await this.takeWarm(request.key, request.signal);
+    const warm = await this.takeWarm(request.key, request.signal, request.oneShot);
     if (!request.oneShot) this.scheduleSpare();
     const proc = procOf(warm);
     try {

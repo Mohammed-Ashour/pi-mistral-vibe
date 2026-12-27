@@ -215,3 +215,131 @@ for (const [label, hints, tools, expected] of [
     assert.deepEqual(listed, expected);
   });
 }
+
+// A burst: several conversations start at once (a batch of subagents). Each gets its own process.
+const burst = async (vibe, m, keys) => {
+  const timed = keys.map(async (key) => {
+    const started = Date.now();
+    await call(vibe, m, [user(key)], { sessionId: key });
+    return Date.now() - started;
+  });
+  return Promise.all(timed);
+};
+
+test("after a burst of cold starts, the pool keeps that many extra spares, so the next burst starts warm", async (t) => {
+  const box = sandbox(t, { FAKE_INIT_DELAY_MS: "300" });
+  const vibe = makeCore(t, box);
+  const m = model();
+  await vibe.prewarm({ model: m });
+  const first = await burst(vibe, m, ["a", "b", "c"]);
+  assert.equal(first.filter((ms) => ms >= 300).length, 2, `one turn took the spare and two waited for a start-up: ${first}`);
+  await until(() => vibe.pool.extraSpares === 2 && box.events("sessionNew").length >= 6);
+  const second = await burst(vibe, m, ["d", "e", "f"]);
+  assert.ok(second.every((ms) => ms < 300), `every turn of the second burst started warm: ${second}`);
+});
+
+test("extra spares stay within MISTRAL_VIBE_SPARES, and 1 keeps only the usual spare", async (t) => {
+  const box = sandbox(t, { MISTRAL_VIBE_SPARES: "2" });
+  const vibe = makeCore(t, box);
+  const m = model();
+  await burst(vibe, m, ["a", "b", "c", "d"]);
+  await until(() => vibe.pool.extraSpares === 1);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vibe.pool.extraSpares, 1, "capped at one extra beyond the usual spare");
+
+  const single = sandbox(t, { MISTRAL_VIBE_SPARES: "1" });
+  const plain = makeCore(t, single);
+  await burst(plain, m, ["a", "b", "c"]);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(plain.pool.extraSpares, 0);
+});
+
+test("extra spares unused for a while are stopped, and the spare switch turns them off too", async (t) => {
+  const box = sandbox(t);
+  // Long enough for both extras to start on a slow CI machine, short enough to watch them go.
+  const vibe = makeCore(t, box, { extraIdleMs: 1500 });
+  const m = model();
+  await burst(vibe, m, ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2);
+  await until(() => vibe.pool.extraSpares === 0, 10000);
+
+  const off = sandbox(t);
+  const noSpare = makeCore(t, off, { spare: false });
+  await burst(noSpare, m, ["a", "b", "c"]);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(noSpare.pool.extraSpares, 0);
+});
+
+test("a ready extra is taken before a usual spare that is still starting", async (t) => {
+  const box = sandbox(t, { FAKE_INIT_DELAY_MS: "800" });
+  const vibe = makeCore(t, box);
+  const m = model();
+  await burst(vibe, m, ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2 && vibe.pool["extras"].every((extra) => extra.value) && vibe.pool["warmValue"], 15000);
+  // This conversation takes the usual spare; its replacement now takes 800 ms to start.
+  await call(vibe, m, [user("d")], { sessionId: "d" });
+  const started = Date.now();
+  await call(vibe, m, [user("e")], { sessionId: "e" });
+  assert.ok(Date.now() - started < 600, `took ${Date.now() - started} ms; a ready extra was idle`);
+});
+
+test("conversations that take the usual spare don't keep unused extras alive", async (t) => {
+  const box = sandbox(t);
+  const vibe = makeCore(t, box, { extraIdleMs: 400 });
+  const m = model();
+  await burst(vibe, m, ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2);
+  const since = Date.now();
+  for (const key of ["d", "e", "f", "g"]) {
+    await until(() => vibe.pool.processCount >= 1);
+    await call(vibe, m, [user(key)], { sessionId: key });
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  await until(() => vibe.pool.extraSpares === 0, 3000);
+  assert.ok(Date.now() - since < 1500, "extras expired on their own schedule");
+});
+
+test("an extra spare that dies is replaced, not handed out", async (t) => {
+  const box = sandbox(t);
+  const vibe = makeCore(t, box);
+  const m = model();
+  await burst(vibe, m, ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2 && vibe.pool["extras"].every((extra) => extra.value));
+  const victim = vibe.pool["extras"][0].value;
+  (victim.proc ?? victim).conn.child.kill("SIGKILL");
+  await until(() => vibe.pool["extras"].length === 2 && vibe.pool["extras"].every((extra) => extra.value && (extra.value.proc ?? extra.value) !== (victim.proc ?? victim)));
+});
+
+test("extra spares follow a model switch, so the next burst needs no config change", async (t) => {
+  const box = sandbox(t, { FAKE_CONFIG_DELAY_MS: "300" });
+  const vibe = makeCore(t, box);
+  await burst(vibe, model(), ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2 && vibe.pool["extras"].every((extra) => extra.value));
+  await vibe.prewarm({ model: model("fake-two") });
+  await until(() => vibe.pool["extras"].every((extra) => extra.value?.applied?.model === "fake-two"));
+  const second = await burst(vibe, model("fake-two"), ["d", "e", "f"]);
+  assert.ok(second.every((ms) => ms < 300), `no start paid a model change: ${second}`);
+});
+
+test("extras still starting during a model switch come up on the new model", async (t) => {
+  const box = sandbox(t, { FAKE_INIT_DELAY_MS: "400", FAKE_CONFIG_DELAY_MS: "200" });
+  const vibe = makeCore(t, box);
+  await burst(vibe, model(), ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2);
+  // Switch while the extras are still starting on the old model.
+  await vibe.prewarm({ model: model("fake-two") });
+  await until(() => vibe.pool["extras"].length === 2 && vibe.pool["extras"].every((extra) => extra.value?.applied?.model === "fake-two"), 10000);
+});
+
+test("two quick model switches leave the extras on the latest model", async (t) => {
+  const box = sandbox(t, { FAKE_CONFIG_DELAY_MS: "200" });
+  const vibe = makeCore(t, box);
+  await burst(vibe, model(), ["a", "b", "c"]);
+  await until(() => vibe.pool.extraSpares === 2 && vibe.pool["extras"].every((extra) => extra.value));
+  void vibe.prewarm({ model: model("fake-two") });
+  await new Promise((r) => setTimeout(r, 50));
+  // Back to the first model while the extras are still switching to fake-two.
+  await vibe.prewarm({ model: model() });
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.ok(vibe.pool["extras"].every((extra) => extra.value?.applied?.model === "fake-one"), "every extra is back on fake-one");
+});
