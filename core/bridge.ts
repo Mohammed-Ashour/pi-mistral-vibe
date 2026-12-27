@@ -225,16 +225,17 @@ export class Bridge {
     return true;
   }
 
+  /** Fail every open call, escalated ones too: a waiting poll gets the failure, and nothing is kept for a later poll. */
   failAll(message: string): void {
     for (const callId of [...this.parks.keys()]) this.complete(callId, text(message, true));
+    for (const record of this.escalations.values()) record.wake?.();
+    this.escalations.clear();
   }
 
   async close(): Promise<void> {
     this.closing = true;
     this.onPark = undefined;
     this.failAll("The host tool bridge closed.");
-    for (const record of this.escalations.values()) record.wake?.();
-    this.escalations.clear();
     await new Promise<void>((resolve) => {
       this.server.close(() => resolve());
       this.server.closeAllConnections?.();
