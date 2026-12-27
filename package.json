@@ -1,6 +1,6 @@
 {
   "name": "pi-mistral-vibe",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "type": "module",
   "description": "Fast Mistral Vibe (ACP) provider for Pi and Pi Roam: warm vibe-acp sessions, live steering, host tools only.",
