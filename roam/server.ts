@@ -48,8 +48,20 @@ export function createServer(discovery: Discovery = defaultDiscovery) {
       const catalog = object.writable<ModelCatalog>({ kind: "listed" });
       const refreshedAt = object.writable<ModelsRefreshedAt>(start.at ? { kind: "refreshed", at: start.at as EpochMs } : { kind: "never" });
       let pending: Promise<void> | undefined;
-      const refresh = (force: boolean) => {
-        if (pending) return pending;
+      let pendingForced = false;
+      let forcedNext: Promise<void> | undefined;
+      const refresh = (force: boolean): Promise<void> => {
+        if (pending) {
+          if (!force || pendingForced) return pending;
+          // A forced refresh must not settle for a non-forced one already running: one forced refresh
+          // follows it, and later forced requests share that one.
+          forcedNext ??= pending.then(() => {
+            forcedNext = undefined;
+            return refresh(true);
+          });
+          return forcedNext;
+        }
+        pendingForced = force;
         pending = (async () => {
           try {
             const next = await discovery.refresh(force);
