@@ -350,7 +350,7 @@ export class VibePool {
       command: python ?? command,
       args: python ? ["-I", "-B", "-c", this.options.directLauncher ?? launcher] : this.options.args,
       cwd,
-      env: vibeEnv(this.env, home),
+      env: { ...vibeEnv(this.env, home), ...(python && this.lastWarm.model && !this.env.VIBE_ACTIVE_MODEL ? { VIBE_ACTIVE_MODEL: this.lastWarm.model } : {}) },
       onUpdate: (sessionId, update) => this.onUpdate(sessionId, update),
       onRequest: (method, params) => this.onRequest(proc, method, params),
       onExit: (code, signal) => this.onExit(proc, code, signal),
