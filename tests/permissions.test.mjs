@@ -85,6 +85,26 @@ test("a title-only request is approved only for a tool the bridge offers", async
   assert.equal(textOf(second.message), "title:reject_once");
 });
 
+test("an agent that sends structured names gets no title-only approval, even for an offered tool's name", async (t) => {
+  const box = sandbox(t);
+  const vibe = makeCore(t, box, { spare: false });
+  const m = model();
+  // This Vibe names its calls (_meta.tool_name), so a real bridged call would carry mcp_pi.codemode.
+  const a = user("go NATIVE:bash");
+  const first = await call(vibe, m, [sys, a]);
+  assert.equal(textOf(first.message), "native:reject_once");
+  // A native or malformed request with no structured identity, titled like the offered tool.
+  const b = user("go PERMIT_TITLE:Run+mcp_pi.codemode");
+  const second = await call(vibe, m, [sys, a, first.message, b]);
+  assert.equal(textOf(second.message), "title:reject_once");
+  assert.equal(toolCalls(second.message).length, 0, "nothing reaches the host");
+  assert.equal(box.events("toolResult").length, 0, "nothing ran");
+  // A structured bridged call still works on the same process.
+  const c = user("go PERMIT:codemode");
+  const third = await call(vibe, m, [sys, a, first.message, b, second.message, c]);
+  assert.equal(third.message.stopReason, "toolUse");
+});
+
 test("the title matcher", () => {
   for (const title of ["mcp_pi.read", "Run mcp_pi.read", "Running mcp_pi.read", "Waiting for approval to run mcp_pi.read", "Approve mcp_pi.read", "pi_read"]) {
     assert.equal(core.bridgeToolFromTitle(title), "read", title);

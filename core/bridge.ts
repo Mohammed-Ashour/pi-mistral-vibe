@@ -141,6 +141,21 @@ export function bridgeToolOf(info: ToolCallInfo | undefined): string | undefined
   return bridgeToolFromTitle(info.title);
 }
 
+/**
+ * Fold a later report about a tool call (a `tool_call_update` or the permission request) into what is
+ * known. A bare structured name that repeats the bridge tool the call was already identified as (by
+ * its `mcp_pi.` name) keeps that identity, but only for a tool the bridge offers: a bare name alone
+ * cannot tell a bridged `bash` from Vibe's own. Any other name replaces the old one.
+ */
+export function mergeCallInfo(seen: ToolCallInfo | undefined, next: ToolCallInfo, offers: (name: string) => boolean): ToolCallInfo {
+  const prior = seen?.toolName ? bridgeToolOf(seen) : undefined;
+  if (prior && next.toolName === prior && offers(prior)) {
+    const { toolName: _bare, ...rest } = next;
+    return { ...seen, ...rest };
+  }
+  return { ...seen, ...next };
+}
+
 function truncate(text: string): string {
   if (text.length <= MAX_RESULT_CHARS) return text;
   const head = Math.floor(MAX_RESULT_CHARS * 0.7);

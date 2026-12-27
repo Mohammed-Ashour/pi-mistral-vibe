@@ -1,5 +1,8 @@
-// Direct mode keeps bare host names (read, bash), so the permission rule must tell a bridged call from
-// a Vibe-native call by the structured name, not by the bare name. Runs under the fake direct launcher.
+// Direct mode offers host tools under their bare names (read, bash), so the permission rule must tell a
+// bridged call from a Vibe-native call by the structured name, not by the bare name. Vibe 3.2.9 still
+// names direct-mode calls `mcp_pi.<name>` (a live direct run logged `mcp_pi.pi_wait`), but that is not
+// proven for every payload: a bare structured name is accepted only for an offered tool whose call was
+// already announced as `mcp_pi.<that name>`. Runs under the fake direct launcher.
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,7 +24,7 @@ function fakeInstall() {
 
 const sys = system("Use the tools.", [tool("read"), tool("bash"), tool("codemode")]);
 
-test("direct mode: a bridged call under its bare name is approved from its id alone and reaches the host", { skip }, async (t) => {
+test("direct mode: a bridged call announced as mcp_pi.<bare host name> is approved from its id alone and reaches the host", { skip }, async (t) => {
   const box = sandbox(t, { MISTRAL_VIBE_DIRECT: "1" });
   const vibe = makeCore(t, box, { spare: false, ...fakeInstall() });
   const m = model();
@@ -52,3 +55,36 @@ test("direct mode: an announced title spoofing mcp_pi.<tool> is refused when the
   assert.equal(textOf(message), "spoof:reject_once");
   assert.equal(toolCalls(message).length, 0);
 });
+
+test("direct mode: a permission request with the bare name of the call announced as mcp_pi.<tool> is approved", { skip }, async (t) => {
+  const box = sandbox(t, { MISTRAL_VIBE_DIRECT: "1" });
+  const vibe = makeCore(t, box, { spare: false, ...fakeInstall() });
+  const m = model();
+  const input = user("go PERMIT_BARE:read");
+  const first = await call(vibe, m, [sys, input]);
+  assert.equal(first.message.stopReason, "toolUse");
+  const [c] = toolCalls(first.message);
+  assert.equal(c.name, "read");
+  const second = await call(vibe, m, [sys, input, first.message, result(c, "42")]);
+  assert.match(textOf(second.message), /^bare:allow_once:42/);
+  assert.deepEqual(box.events("permission")[0].toolCall._meta, { tool_name: "read" }, "the request carried the bare name");
+});
+
+test("direct mode: a bare name that differs from the announced mcp_pi.<tool> is refused", { skip }, async (t) => {
+  const box = sandbox(t, { MISTRAL_VIBE_DIRECT: "1" });
+  const vibe = makeCore(t, box, { spare: false, ...fakeInstall() });
+  const { message } = await call(vibe, model(), [sys, user("go PERMIT_BARE:read:bash")]);
+  assert.equal(textOf(message), "bare:reject_once:not-run");
+  assert.equal(toolCalls(message).length, 0);
+});
+
+for (const name of ["bash", "read"]) {
+  test(`direct mode: a call known only by the bare name ${name} (offered) is refused`, { skip }, async (t) => {
+    const box = sandbox(t, { MISTRAL_VIBE_DIRECT: "1" });
+    const vibe = makeCore(t, box, { spare: false, ...fakeInstall() });
+    const { message } = await call(vibe, model(), [sys, user(`go NATIVE_BARE:${name}`)]);
+    assert.equal(textOf(message), "nativebare:reject_once");
+    assert.equal(box.events("permission")[0].outcome, "reject_once");
+    assert.equal(toolCalls(message).length, 0, "nothing reaches the host");
+  });
+}

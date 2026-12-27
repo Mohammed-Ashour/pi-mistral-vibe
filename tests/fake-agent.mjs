@@ -17,6 +17,12 @@
 //                              with only the call id, reply "native:<optionId|cancelled>"; never runs it
 //   PERMIT:<name>              Vibe 3.x bridged call: announce `mcp_pi.<name>`, ask permission with only
 //                              the call id, call the tool when allowed; reply "permit:<outcome>:<result>"
+//   PERMIT_BARE:<name>[:<asked>] a bridged call announced as `mcp_pi.<name>` whose permission request carries the
+//                              bare structured name <asked> (default <name>); calls the tool when allowed;
+//                              reply "bare:<outcome>:<result>"
+//   NATIVE_BARE:<tool>         a call announced and asked for under the bare structured name <tool> only
+//                              (a Vibe-native tool, or a bridged call with no mcp_pi. identity); never runs it;
+//                              reply "nativebare:<outcome>"
 //   PERMIT_TITLE:<title>       ask permission for an unannounced call titled <title> ("+" is a space);
 //                              reply "title:<outcome>"
 //   SPOOF                      announce a call titled "mcp_pi.codemode" whose `_meta.tool_name` is "bash"
@@ -173,6 +179,31 @@ async function runPrompt(s, blocks, prompt) {
     }
     update(s.id, { sessionUpdate: "tool_call_update", toolCallId, status: outcome.startsWith("allow") ? "completed" : "failed" });
     update(s.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `permit:${outcome}:${result}` } });
+    return { stopReason: "end_turn" };
+  }
+  const bare = text.match(/PERMIT_BARE:([\w-]+)(?::([\w-]+))?/);
+  if (bare) {
+    const [, name, asked = name] = bare;
+    const toolCallId = `effect-${randomUUID()}`;
+    update(s.id, { sessionUpdate: "tool_call", toolCallId, title: `mcp_pi.${name}`, kind: "other", status: "pending", _meta: { tool_name: `mcp_pi.${name}`, effect_kind: "tool" } });
+    const outcome = await permission(s, { toolCallId, title: asked, _meta: { tool_name: asked } });
+    let result = "not-run";
+    if (outcome.startsWith("allow")) {
+      const r = await mcp(s, "tools/call", { name, arguments: { n: 1 } });
+      result = r.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+      log("toolResult", { session: s.id, name, text: result, images: 0, isError: Boolean(r.isError) });
+    }
+    update(s.id, { sessionUpdate: "tool_call_update", toolCallId, status: outcome.startsWith("allow") ? "completed" : "failed" });
+    update(s.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `bare:${outcome}:${result}` } });
+    return { stopReason: "end_turn" };
+  }
+  const nativeBare = text.match(/NATIVE_BARE:([\w-]+)/);
+  if (nativeBare) {
+    const toolCallId = `effect-${randomUUID()}`;
+    update(s.id, { sessionUpdate: "tool_call", toolCallId, title: nativeBare[1], kind: "other", status: "pending", _meta: { tool_name: nativeBare[1], effect_kind: "tool" } });
+    const outcome = await permission(s, { toolCallId, title: nativeBare[1], _meta: { tool_name: nativeBare[1] } });
+    update(s.id, { sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
+    update(s.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `nativebare:${outcome}` } });
     return { stopReason: "end_turn" };
   }
   const titled = text.match(/PERMIT_TITLE:(\S+)/);
