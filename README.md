@@ -4,6 +4,23 @@ Mistral Vibe's models in [Pi](https://pi.dev) and Pi Roam, through the local `vi
 
 ![Pi with a Mistral Vibe model: it reads stats.py and test_stats.py, fixes median, runs the tests, then adds the docstring asked for in a message typed while it worked](docs/media/vibe-in-pi.gif)
 
+## Why this plugin
+
+Compared with [pi-vibe-acp](https://github.com/huaxel/pi-vibe-acp), which it replaces, and with running `vibe` in a terminal:
+
+- **Pi runs every action.** Each file read, edit and command is a Pi tool call, with Pi's permissions, rendering and history. Vibe's own file, shell and script tools are off and refused. Benchmark audits matched all 830 Pi calls in the latest run.
+- **No start-up wait.** A Vibe process with your model and thinking level is ready when the session opens, and a spare waits for the next conversation. pi-vibe-acp paid Vibe's 2.5 to 10 s start-up on the first turn.
+- **Sessions survive.** Idle processes stay 15 minutes, and the next turn resumes the same Vibe session, also after a Pi restart, `/reload` or `/resume`. Editing or forking an earlier message forks the Vibe session instead of replaying it.
+- **Steering works.** A message you type while Vibe works reaches it at its next step. Esc returns at once and keeps the session.
+- **Direct mode** (opt-in) lets the model call Pi's tools directly instead of writing a `run_typescript` script for each one. It beat the normal route in every benchmark setting, and on Mistral 5 Nano in a warm session it beat plain `vibe` (see [Direct mode](#direct-mode-experimental)).
+- **Parallel tool calls arrive together.** Pi's tools are approved for the session in Vibe, and Pi does not wait for Vibe to shut down when you exit.
+- **Smaller requests.** Vibe's minimal prompt profile and a single system prompt cut the fixed input from about 6.1k to about 4.3k tokens per call.
+- **Pi stays in charge of context.** Pi compacts before Vibe would, model and system prompt changes reach Vibe mid-conversation, thinking levels round down instead of up, and images are capped and checked so one bad image cannot break a turn.
+- **Your Vibe setup is untouched.** Vibe runs in a temporary home. Only refreshed sign-in tokens are written back, and the temporary home, which holds copied credentials, is deleted as soon as Vibe exits.
+- **Pi Roam** is supported from the same package.
+
+Limits: direct mode depends on Vibe 3.2.9 internals and falls back to the normal route when they change. Mistral 5 Flash is still slower than plain `vibe` on cold runs and on multi-file work.
+
 ## Quick start
 
 Sign in to Mistral Vibe once by running `vibe`, and make sure `vibe-acp` is on `PATH` or in `~/.local/bin`. Then:
@@ -102,7 +119,18 @@ Safety checks:
 - **Before every model request**, the launcher reads the request body and compares its tool list with the bridge's tools: same names, descriptions and parameter schemas, nothing missing, nothing extra. On a mismatch the worker exits (code 78) before the request is sent. That turn fails without a retry, because earlier tool calls may already have changed files; the plugin warns once, stops its idle direct-mode processes, and runs the rest of the session in the normal mode.
 - The agent profile still denies Vibe's own tools, and the permission checks below still apply.
 
-Measured on mistral-5-0-flash and mistral-5-0-nano: 11.8% and 10.6% less mean wall time than the normal mode (the Nano interval includes zero), with no extra test failures (see [BENCHMARK.md](BENCHMARK.md#direct-mode)). It relies on Vibe internals, so it stays off by default and pinned to one Vibe release.
+![Pi in direct mode on Mistral 5 Nano: asked to fix a failing test, Vibe edits cart.js through Pi's edit tool, runs node --test through Pi's bash tool, and reports 1 test passed](docs/media/vibe-direct-mode.gif)
+
+Latest benchmark (v0.1.5, two tasks, three runs per cell, low thinking). Mean seconds; the percentages are direct mode's change with bootstrap 95% intervals, negative is faster:
+
+| Setting | Plain `vibe` | Normal | Direct | Direct vs plain | Direct vs normal |
+|---|---:|---:|---:|---:|---:|
+| Cold, Nano | 15.0 | 30.2 | 16.8 | +11.7% [−9.1, +37.0] | −44.4% [−54.3, −32.2] |
+| Cold, Flash | 16.3 | 28.8 | 24.5 | +50.9% [+19.5, +87.5] | −14.8% [−30.9, −0.1] |
+| Warm, Nano | 22.5 | 27.2 | 13.0 | −42.3% [−53.7, −23.2] | −52.2% [−57.3, −45.6] |
+| Warm, Flash | 17.2 | 24.2 | 19.7 | +14.7% [−1.7, +40.2] | −18.6% [−24.5, −10.9] |
+
+Cold is a fresh `pi -p` (or `vibe -p`) per task. Warm keeps one prewarmed Pi session (or one `vibe-acp` process) across tasks. Intervals that include zero are not a measured difference. With three runs per cell, treat the warm Nano result as promising rather than settled. Every run passed the task's tests, and the independent checks on the larger task passed 9/12 in both plugin modes and 3/12 for plain `vibe`. Direct mode relies on Vibe internals, so it stays off by default and pinned to one Vibe release. Earlier measurements are in [BENCHMARK.md](BENCHMARK.md#direct-mode).
 
 Limits: Vibe's 60 s cap on MCP tool calls still applies (the poll path handles longer tools). When Vibe compacts its own context it sends a request without tools, which the request check refuses: that turn fails and the session continues in the normal mode. Direct mode replays once after a Pi restart, `/reload`, or `/resume` because the saved checkpoint does not store tool aliases. A session also replays when switching between direct and normal mode.
 
